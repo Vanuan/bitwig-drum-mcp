@@ -1,0 +1,172 @@
+{
+  "tool": "list_tracks",
+  "profile": "bitwig-mcp-core/v0",
+  "capabilities": [
+    "tracks"
+  ],
+  "input": {},
+  "expected_output": {
+    "ok": true,
+    "backend": "bitwig",
+    "verification": "verified",
+    "data": {
+      "tracks": [
+        {
+          "index": 0,
+          "name": "Acoustic Drums Kit 3 Clean",
+          "type": "Instrument",
+          "hasDrumPads": true,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 1,
+          "name": "Audio 2",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 2,
+          "name": "10 Brass",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 3,
+          "name": "9 Other",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 4,
+          "name": "8 Synth",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 5,
+          "name": "7 Strings",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 6,
+          "name": "6 Percussion",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 7,
+          "name": "5 Keyboard",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 8,
+          "name": "4 Guitar",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 9,
+          "name": "3 Bass",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 10,
+          "name": "2 Drums",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 11,
+          "name": "1 Backing Vocals",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.5407418735600996
+        },
+        {
+          "index": 12,
+          "name": "0 Lead Vocals",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.690741873560098
+        },
+        {
+          "index": 13,
+          "name": "0 Lead Vocals",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.7157418735600982
+        },
+        {
+          "index": 14,
+          "name": "0 Lead Vocals",
+          "type": "Audio",
+          "hasDrumPads": false,
+          "mute": true,
+          "solo": false,
+          "volume": 0.6813668735600982
+        },
+        {
+          "index": 15,
+          "name": "FX 1",
+          "type": "Effect",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.7937005259840999
+        },
+        {
+          "index": 16,
+          "name": "Master",
+          "type": "Master",
+          "hasDrumPads": false,
+          "mute": false,
+          "solo": false,
+          "volume": 0.7937005259840999
+        }
+      ],
+      "count": 17
+    }
+  },
+  "server_specific": false
+}

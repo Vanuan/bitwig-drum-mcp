@@ -1,0 +1,14 @@
+{
+  "tool": "read_drum_pattern",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "drum-grid"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 3,
+    "step_size": 0.25
+  },
+  "expected_output": "Track: Acoustic Drums Kit 3 Clean | slot: 3 | clip: \"Basic Beat\" | loop 4.0 beats | step 0.25 beats\n           0         1     \n           0123456789012345\nKick       X.......x.......\nSnare 1    ....x.......x...\nHH Closed  x.x.x.x.x.x.x.x.\n\nNotes: 12 | loopStart=0.0 loopLength=4.0 playStart=0.0 playStop=4.0 loopEnabled=True",
+  "server_specific": false
+}

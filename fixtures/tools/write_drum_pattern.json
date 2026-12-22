@@ -1,0 +1,64 @@
+{
+  "tool": "write_drum_pattern",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "drum-grid"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7,
+    "step_beats": 0.25,
+    "grid": {
+      "Kick": "x...x...x...x...",
+      "Snare 1": "....x.......x...",
+      "HH Closed": "x.x.x.x.x.x.x.x."
+    }
+  },
+  "expected_output": {
+    "ok": true,
+    "sync": "grid",
+    "track": {
+      "index": 0,
+      "name": "Acoustic Drums Kit 3 Clean"
+    },
+    "slot": 7,
+    "mode": "replace",
+    "stepBeats": 0.25,
+    "notesWritten": 14,
+    "writeVerified": true,
+    "clip": {
+      "name": "",
+      "loopStart": 0.0,
+      "loopLength": 4.0,
+      "playStart": 0.0,
+      "playStop": 4.0,
+      "loopEnabled": true
+    },
+    "snapshotId": "2026-12-22T17-09-59-397Z-acoustic-drums-kit-3-cle-slot7-41ca6",
+    "note": "Grid writes are NOT in Bitwig's Undo stack; use restore_snapshot(snapshot_id) to revert."
+  },
+  "ignore_paths": [
+    "snapshotId"
+  ],
+  "write": true,
+  "preconditions": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7,
+    "slot_empty": true
+  },
+  "postconditions": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7,
+    "noteCount": 14
+  },
+  "cleanup": [
+    {
+      "tool": "delete_clip",
+      "input": {
+        "track_name": "Acoustic Drums Kit 3 Clean",
+        "slot": 7
+      }
+    }
+  ],
+  "server_specific": false
+}

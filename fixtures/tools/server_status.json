@@ -1,0 +1,42 @@
+{
+  "tool": "server_status",
+  "profile": "bitwig-mcp-core/v0",
+  "capabilities": [
+    "health"
+  ],
+  "input": {},
+  "expected_output": {
+    "ok": true,
+    "backend": "bitwig",
+    "verification": "verified",
+    "data": {
+      "bridgeVersion": "1.2.0",
+      "hostVersion": "bitwig-5.2",
+      "hostProduct": "Bitwig Studio",
+      "hostVendor": "Bitwig",
+      "apiVersion": 19,
+      "requiredApiVersion": 18,
+      "importerExtension": ".bwmcp",
+      "thread": "Control Surface Session",
+      "port": 8182,
+      "transport": {
+        "playing": false,
+        "positionBeats": 0.0,
+        "arrangerRecordEnabled": false,
+        "tempo": 80.0,
+        "tempoDisplayed": "80.00 BPM",
+        "timeSignature": "4/4"
+      },
+      "connected": true
+    }
+  },
+  "ignore_paths": [
+    "data.bridgeVersion",
+    "data.transport.playing",
+    "data.transport.positionBeats",
+    "data.transport.arrangerRecordEnabled",
+    "data.transport.tempo",
+    "data.transport.tempoDisplayed"
+  ],
+  "server_specific": false
+}

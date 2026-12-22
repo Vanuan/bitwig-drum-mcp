@@ -1,0 +1,21 @@
+{
+  "tool": "launch_clip",
+  "profile": "bitwig-mcp-core/v0",
+  "capabilities": [
+    "clip-slots"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": -1
+  },
+  "expected_output": {
+    "ok": false,
+    "backend": "bitwig",
+    "error": "bad_request",
+    "message": "slot >= 0 is required for launchClip"
+  },
+  "expect_error": true,
+  "expected_error_contains": "bad_request",
+  "server_specific": false,
+  "note": "Negative validation fixture; success launch has audible transport side effects and is covered by manual smoke testing."
+}

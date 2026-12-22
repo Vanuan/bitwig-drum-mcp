@@ -1,0 +1,14 @@
+{
+  "tool": "get_session",
+  "profile": "bitwig-mcp-core/v0",
+  "capabilities": [
+    "session"
+  ],
+  "input": {},
+  "expected_output": "Transport: stopped | tempo 120.00 BPM | 4/4\n\nTracks:\n  [0] Acoustic Drums Kit 3 Clean (DRUMS, armed) vol=0.541\n  [1] Audio 2 (Audio) vol=0.541\n  [2] 10 Brass (Audio, muted) vol=0.541\n  [3] 9 Other (Audio) vol=0.541\n  [4] 8 Synth (Audio) vol=0.541\n  [5] 7 Strings (Audio, muted) vol=0.541\n  [6] 6 Percussion (Audio) vol=0.541\n  [7] 5 Keyboard (Audio) vol=0.541\n  [8] 4 Guitar (Audio, muted) vol=0.541\n  [9] 3 Bass (Audio) vol=0.541\n  [10] 2 Drums (Audio) vol=0.541\n  [11] 1 Backing Vocals (Audio, muted) vol=0.541\n  [12] 0 Lead Vocals (Audio, muted) vol=0.691\n  [13] 0 Lead Vocals (Audio, muted) vol=0.716\n  [14] 0 Lead Vocals (Audio, muted) vol=0.681\n  [15] FX 1 (Effect) vol=0.794\n  [16] Master (Master) vol=0.794\n\nScenes: 0:Scene 1, 1:Scene 2, 2:Scene 3, 3:Scene 4, 4:Scene 5, 5:Scene 6, 6:Scene 7, 7:Scene 8, 8:(unnamed), 9:(unnamed), 10:(unnamed), 11:(unnamed), 12:(unnamed), 13:(unnamed), 14:(unnamed), 15:(unnamed)\n\nOccupied clip slots:\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 0: \"(unnamed)\"\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 1: \"(unnamed)\"\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 2: \"(unnamed)\"\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 3: \"Basic Beat\"\n  track [1] \"Audio 2\" slot 2: \"Dub Warped Clip\"",
+  "ignore_text_patterns": [
+    "Transport: [a-z]+ \\| tempo [0-9.]+ BPM"
+  ],
+  "server_specific": false,
+  "note": "Formatted text wire output preserved from the Python server."
+}

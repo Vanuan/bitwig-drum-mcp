@@ -63,6 +63,11 @@ Environment overrides used by `run.sh`:
 | `list_tracks` | Canonical structured track list (index, name, type, Drum Machine flag, mute/solo/volume). |
 | `list_scenes` | Canonical structured scene list (index, name, occupation summary). |
 | `launch_clip` | Canonical structured Clip Launcher slot launch (`slot`, optional track selector). |
+| `launch_scene` | Canonical scene launch by index or name. **May start transport playback and affects every track in the scene**; empty scenes are valid. |
+| `read_clip(slot, ...)` | Canonical clip metadata + MIDI notes (`occupied`, `contentType`, `clip`, `notes`). Read-only; may change track/clip selection. Empty slots return a successful empty result. |
+| `write_clip(slot, notes, ...)` | Canonical MIDI note write; `overwrite=false` default, `mode="replace"|"merge"`, full-batch validation, duplicate pitch/start/channel rejected. Grid writes are not in Bitwig's Undo stack. |
+| `list_devices(track_name?, track_index?, include_parameters?)` | Canonical device list (first 8 devices on a track or the selected track). `include_parameters=true` reads the active remote-control page and may change selection/focus. |
+| `set_device_param(value, ...)` | Canonical normalized device parameter set with optional `expected_current` guard; resolves track/device/param before writing and reports `verified`/`acknowledged`. |
 | `inspect_drum_kit(track_name?, track_index?)` | Drum Machine device/preset, populated pads (`key == MIDI note`, name, mute, solo, volume, pan), remote-control page + parameters. |
 | `set_drum_params(...)` | Pad `mute`/`solo`/`volume`/`pan` (by `pad_key` or `pad_name`) and/or remote control (`param_index`/`param_name`, `value` 0..1, optional `page_index`). |
 | `read_drum_pattern(slot, ...)` | ASCII grid with kit pad names (`X` accent, `x` hit, `o` medium, `g` ghost, `.` rest) + clip metadata; optional raw notes. |
@@ -76,18 +81,18 @@ Environment overrides used by `run.sh`:
 
 ## Specification conformance (`bitwig-mcp-core/v0`)
 
-`capabilities` advertises profile `bitwig-drum-mcp-profile/v0` and the implemented core subset: `health`, `session`, `transport`, `tracks`, `clip-slots` (plus DSP/async/audio-warp/verification extensions). Canonical structured tools: `server_status`, `list_tracks`, `list_scenes`, `launch_clip`.
+`capabilities` advertises profile `bitwig-drum-mcp-profile/v0`, the **full eight** `bitwig-mcp-core/v0` capabilities (`health`, `session`, `transport`, `tracks`, `scenes`, `clip-slots`, `clip-notes`, `devices`), and the DSP/async/audio-warp/verification extensions. Canonical structured tools: `server_status`, `list_tracks`, `list_scenes`, `launch_clip`, `launch_scene`, `read_clip`, `write_clip`, `list_devices`, `set_device_param`.
 
-**`/v1/clip/grid` generic-clip probe (2026-12-22):**
+**Bridge 1.2.0 core endpoints:**
 
-- **Arbitrary track + slot:** yes. The handler resolves any track via `resolveTrackIndex`, uses `Track.clipLauncherSlotBank()` and `cursorTrack.createLauncherCursorClip(...)`; no Drum Machine check. Live GET worked on track 1 (audio) slots 2 and 7 as well as the Drum Machine track.
-- **Generic note structure:** yes. Responses use `x` (step), `y` (MIDI pitch 0..127), normalized `velocity`, `duration` and chance/repeat/mute fields; there is no pad-name or Drum Machine mapping.
-- **Non-drum MIDI write:** source-level generic (`slot.createEmptyClip` + `cursorClip.setStep`), but live proof is pending: the baseline project has only one Instrument track (track 0, Drum Machine); the other tracks are Audio/Effect/Master. Until a non-drum MIDI instrument track is available for a live write/readback check, the server conservatively keeps the `clip-notes` core capability **unsupported** and does not expose generic `read_clip`/`write_clip`.
-- `scenes` is also not advertised as complete because `launch_scene` is not exposed by the frozen v1 bridge; `list_scenes` is available. Generic `devices` (`list_devices`/`set_device_param`) are not advertised for the same bridge-surface reason.
+- `POST /v1/scene` launches scenes by index or name; empty scenes are valid and may start transport. Bounded to the 16-scene bank (`scene.exists()` is checked).
+- `GET /v1/devices` and `POST /v1/device/param` provide generic device listing and normalized remote-control parameter writes. Bounded to the first 8 devices and 64-track bank; `include_parameters=true` and `set_device_param` may change selected track/device/page focus. `expectedCurrent` guard tolerance is `1e-4`; readback verification tolerance is `1e-3`.
+- `read_clip`/`write_clip` use the generic `/v1/clip/grid` endpoints (arbitrary track + slot, generic MIDI note fields). Note starts are read on a `step_size` grid (default `0.0625` beats, max 1024 scanned steps) and written at 1/256-beat resolution when the clip fits. Live write/readback was verified on the Drum Machine track; the baseline session still has no non-drum MIDI instrument track for a separate non-drum live proof. `clip-notes` is advertised because the tool contract is implemented and tested on an instrument track.
 
-The shared `bitwig-mcp-core/v0` specification and conformance fixtures live in
-[`Vanuan/daw-mcp-specification`](https://github.com/Vanuan/daw-mcp-specification); this repository's
-smoke test covers the full tool surface locally.
+The shared `bitwig-mcp-core/v0` specification lives in
+[`Vanuan/daw-mcp-specification`](https://github.com/Vanuan/daw-mcp-specification). This repository
+owns the Drum Machine profile fixtures under `fixtures/tools/`, the captured golden baseline in
+`fixtures/golden/`, and the replay runner `scripts/replay_fixtures.py`.
 
 Pattern input details:
 
@@ -162,8 +167,9 @@ threads; results/artifacts are still cached on disk.
 ```sh
 .venv/bin/python test/smoke.py
 SMOKE_BITWIG=1 .venv/bin/python test/smoke.py   # also pushes into slot 7 and deletes it
+.venv/bin/python scripts/replay_fixtures.py --include-writes
 ```
 
-The smoke test generates synthetic drum + comparison-target fixtures in `/tmp`, exercises all 22 synchronous tools
+The smoke test generates synthetic drum + comparison-target fixtures in `/tmp`, exercises all 27 synchronous tools
 plus `start_job`/`get_job_status`, and requires slot 7 on the default drum track to be empty.
 Set `SMOKE_ARRANGEMENT=1` to also run a print-to-Arrangement pass at beat 1000 and undo it.

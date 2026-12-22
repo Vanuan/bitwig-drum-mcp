@@ -1,0 +1,15 @@
+{
+  "tool": "restore_snapshot",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "snapshots"
+  ],
+  "input": {
+    "snapshot_id": "not-a-real-snapshot"
+  },
+  "expected_output": null,
+  "expect_error": true,
+  "expected_error_contains": "Snapshot \"not-a-real-snapshot\" not found.",
+  "server_specific": false,
+  "note": "Negative fixture; successful snapshot restore is covered by smoke."
+}

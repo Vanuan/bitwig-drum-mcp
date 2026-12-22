@@ -1,0 +1,37 @@
+{
+  "tool": "transport",
+  "profile": "bitwig-mcp-core/v0",
+  "capabilities": [
+    "transport"
+  ],
+  "input": {
+    "action": "stop"
+  },
+  "expected_output": {
+    "ok": true,
+    "action": "stop",
+    "transport": {
+      "playing": false,
+      "positionBeats": 0.0,
+      "arrangerRecordEnabled": false,
+      "tempo": 80.0,
+      "tempoDisplayed": "80.00 BPM",
+      "timeSignature": "4/4"
+    }
+  },
+  "ignore_paths": [
+    "transport.playing",
+    "transport.positionBeats",
+    "transport.arrangerRecordEnabled",
+    "transport.tempo",
+    "transport.tempoDisplayed"
+  ],
+  "write": true,
+  "preconditions": {
+    "transport": "stopped_or_playing"
+  },
+  "postconditions": {
+    "transport": "stopped"
+  },
+  "server_specific": false
+}

@@ -226,6 +226,95 @@ def launch_clip(
     )
 
 
+def launch_scene(
+    scene_index: int | None = None,
+    scene_name: str | None = None,
+) -> dict:
+    return bitwig_core.launch_scene(scene_index=scene_index, scene_name=scene_name)
+
+
+def read_clip(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    include_notes: bool = True,
+    key_min: int | None = None,
+    key_max: int | None = None,
+    step_size: float = 0.0625,
+) -> dict:
+    return bitwig_core.read_clip(
+        slot,
+        track_name=track_name,
+        track_index=track_index,
+        include_notes=include_notes,
+        key_min=key_min,
+        key_max=key_max,
+        step_size=step_size,
+        default_track=DEFAULT_TRACK,
+    )
+
+
+def write_clip(
+    slot: int,
+    notes: list[dict],
+    track_name: str | None = None,
+    track_index: int | None = None,
+    overwrite: bool = False,
+    mode: str = "replace",
+    name: str | None = None,
+    length_beats: float | None = None,
+) -> dict:
+    return bitwig_core.write_clip(
+        slot,
+        notes,
+        track_name=track_name,
+        track_index=track_index,
+        overwrite=overwrite,
+        mode=mode,
+        name=name,
+        length_beats=length_beats,
+        default_track=DEFAULT_TRACK,
+    )
+
+
+def list_devices(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    include_parameters: bool = False,
+) -> dict:
+    return bitwig_core.list_devices(
+        track_name=track_name,
+        track_index=track_index,
+        include_parameters=include_parameters,
+        default_track=DEFAULT_TRACK,
+    )
+
+
+def set_device_param(
+    value: float,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    device_index: int | None = None,
+    device_name: str | None = None,
+    param_index: int | None = None,
+    param_name: str | None = None,
+    page_index: int | None = None,
+    expected_current: float | None = None,
+) -> dict:
+    return bitwig_core.set_device_param(
+        value,
+        track_name=track_name,
+        track_index=track_index,
+        device_index=device_index,
+        device_name=device_name,
+        param_index=param_index,
+        param_name=param_name,
+        page_index=page_index,
+        expected_current=expected_current,
+        default_track=DEFAULT_TRACK,
+    )
+
+
 def inspect_drum_kit(track_name: str | None = None, track_index: int | None = None) -> str:
     track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
     kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)

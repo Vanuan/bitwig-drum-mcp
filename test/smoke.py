@@ -133,6 +133,11 @@ async def run():
                     "list_tracks",
                     "list_scenes",
                     "launch_clip",
+                    "launch_scene",
+                    "read_clip",
+                    "write_clip",
+                    "list_devices",
+                    "set_device_param",
                     "inspect_drum_kit",
                     "set_drum_params",
                     "read_drum_pattern",
@@ -169,7 +174,10 @@ async def run():
                 and cap.get("spec") == "bitwig-mcp-core/v0"
                 and cap.get("profiles") == ["bitwig-drum-mcp-profile/v0"]
                 and "health" in cap.get("capabilities", [])
-                and "transport" in cap.get("capabilities", []),
+                and "transport" in cap.get("capabilities", [])
+                and "scenes" in cap.get("capabilities", [])
+                and "clip-notes" in cap.get("capabilities", [])
+                and "devices" in cap.get("capabilities", []),
                 txt[:400],
             )
 
@@ -372,6 +380,67 @@ async def run():
                 "launch_clip rejects invalid slot",
                 res.isError is True and "bad_request" in txt,
                 txt,
+            )
+
+            res, txt = await call("launch_scene", {})
+            check(
+                "launch_scene requires selector",
+                res.isError is True and "bad_request" in txt,
+                txt[:300],
+            )
+            res, txt = await call("launch_scene", {"scene_index": 0, "scene_name": "Scene 2"})
+            check(
+                "launch_scene rejects mismatched selectors",
+                res.isError is True and "bad_request" in txt,
+                txt[:300],
+            )
+            res, txt = await call("launch_scene", {"scene_index": 7})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "launch_scene",
+                (not res.isError)
+                and data.get("data", {}).get("scene", {}).get("index") == 7
+                and data.get("data", {}).get("launched") is True,
+                txt[:400],
+            )
+            await call("transport", {"action": "stop"})
+            await call("transport", {"action": "setPosition", "beats": orig_position})
+
+            res, txt = await call("read_clip", {"track_name": TRACK, "slot": 3})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            rd = data.get("data", {}) if isinstance(data, dict) else {}
+            check(
+                "read_clip",
+                (not res.isError)
+                and rd.get("occupied") is True
+                and rd.get("contentType") == "notes"
+                and len(rd.get("notes") or []) > 0,
+                txt[:400],
+            )
+            res, txt = await call("write_clip", {"track_name": TRACK, "slot": 7, "notes": []})
+            check(
+                "write_clip validates empty notes",
+                res.isError is True and "bad_request" in txt,
+                txt[:300],
+            )
+            res, txt = await call("list_devices", {"track_index": 0})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            ld = data.get("data", {}) if isinstance(data, dict) else {}
+            check(
+                "list_devices",
+                (not res.isError)
+                and ld.get("count", 0) >= 1
+                and ld.get("devices", [{}])[0].get("name") == "Drum Machine",
+                txt[:400],
+            )
+            res, txt = await call(
+                "set_device_param",
+                {"track_index": 0, "device_index": 0, "param_index": 0, "value": 2.0},
+            )
+            check(
+                "set_device_param validates value",
+                res.isError is True and "bad_request" in txt,
+                txt[:300],
             )
 
             # New additive transport actions (safe round-trips).

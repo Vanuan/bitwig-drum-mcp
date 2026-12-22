@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-22",
+  "note": "Reference baseline for parity and golden tests. Captured via the live MCP tools (bridge_health, get_session) against the running DrumsMCP extension. positionBeats is transport playhead state and may vary between captures; everything else is the frozen session fixture. WAV golden renders are not yet captured: the bridge has no render/export endpoint, so they require a one-time native Bitwig export.",
+  "mcpServer": "drum-mcp/server.py (Python FastMCP stdio)",
+  "bridge": "http://127.0.0.1:8182",
+  "capture": {
+    "tool": "bridge_health",
+    "result": {
+      "ok": true,
+      "bridgeVersion": "1.1.0",
+      "hostVersion": "bitwig-5.2",
+      "hostProduct": "Bitwig Studio",
+      "hostVendor": "Bitwig",
+      "apiVersion": 19,
+      "requiredApiVersion": 18,
+      "importerExtension": ".bwmcp",
+      "thread": "Control Surface Session",
+      "port": 8182,
+      "transport": {
+        "playing": false,
+        "positionBeats": 53.78844444430433,
+        "arrangerRecordEnabled": false,
+        "tempo": 80,
+        "tempoDisplayed": "80.00 BPM",
+        "timeSignature": "4/4"
+      }
+    }
+  },
+  "session": {
+    "tool": "get_session",
+    "summary": {
+      "transport": "stopped",
+      "tempo": 80,
+      "timeSignature": "4/4",
+      "drumTrackIndex": 0,
+      "drumTrackName": "Acoustic Drums Kit 3 Clean",
+      "occupiedDrumSlots": [0, 1, 2, 3],
+      "drumSlot3Name": "Basic Beat",
+      "audio2Slot2Name": "Dub Warped Clip",
+      "trackCount": 17,
+      "sceneCount": 16
+    },
+    "text": "Transport: stopped | tempo 80.00 BPM | 4/4\n\nTracks:\n  [0] Acoustic Drums Kit 3 Clean (DRUMS) vol=0.541\n  [1] Audio 2 (Audio) vol=0.541\n  [2] 10 Brass (Audio, muted) vol=0.541\n  [3] 9 Other (Audio) vol=0.541\n  [4] 8 Synth (Audio) vol=0.541\n  [5] 7 Strings (Audio, muted) vol=0.541\n  [6] 6 Percussion (Audio) vol=0.541\n  [7] 5 Keyboard (Audio) vol=0.541\n  [8] 4 Guitar (Audio, muted) vol=0.541\n  [9] 3 Bass (Audio) vol=0.541\n  [10] 2 Drums (Audio) vol=0.541\n  [11] 1 Backing Vocals (Audio, muted) vol=0.541\n  [12] 0 Lead Vocals (Audio, muted) vol=0.691\n  [13] 0 Lead Vocals (Audio, muted) vol=0.716\n  [14] 0 Lead Vocals (Audio, muted) vol=0.681\n  [15] FX 1 (Effect) vol=0.794\n  [16] Master (Master) vol=0.794\n\nScenes: 0:Scene 1, 1:Scene 2, 2:Scene 3, 3:Scene 4, 4:Scene 5, 5:Scene 6, 6:Scene 7, 7:Scene 8, 8:(unnamed), 9:(unnamed), 10:(unnamed), 11:(unnamed), 12:(unnamed), 13:(unnamed), 14:(unnamed), 15:(unnamed)\nOccupied clip slots:\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 0: (unnamed)\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 1: (unnamed)\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 2: (unnamed)\n  track [0] \"Acoustic Drums Kit 3 Clean\" slot 3: \"Basic Beat\"\n  track [1] \"Audio 2\" slot 2: \"Dub Warped Clip\""
+  }
+}

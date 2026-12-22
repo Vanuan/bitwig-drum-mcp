@@ -1,0 +1,25 @@
+{
+  "tool": "set_drum_params",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "kit-params"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "pad_name": "Rim",
+    "mute": false
+  },
+  "expected_output": "Updated \"Acoustic Drums Kit 3 Clean\".\nPad 42 \"Rim\": mute=false solo=false volume=0.794 0.0 dB pan=0.500 0.00 %",
+  "write": true,
+  "preconditions": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "pad_name": "Rim",
+    "mute": false
+  },
+  "postconditions": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "pad_name": "Rim",
+    "mute": false
+  },
+  "server_specific": false
+}

@@ -1,0 +1,12 @@
+{
+  "tool": "inspect_drum_kit",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "kit-inspect"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean"
+  },
+  "expected_output": "Track [0] \"Acoustic Drums Kit 3 Clean\" — device \"Drum Machine\" preset \"Acoustic Drums Kit 3 Clean\"\n\nPads (key == MIDI note; kit layout differs from General MIDI — use these names or keys):\n  key  name      mute  solo  volume / displayed        pan / displayed\n  36   Kick      false false 0.794 0.0 dB     0.500 0.00 %\n  37   Snare 1   false false 0.794 0.0 dB     0.500 0.00 %\n  38   HH Closed false false 0.794 0.0 dB     0.500 0.00 %\n  39   HH Open   false false 0.794 0.0 dB     0.500 0.00 %\n  40   Ride      false false 0.794 0.0 dB     0.500 0.00 %\n  41   Sn1 RmSht false false 0.794 0.0 dB     0.500 0.00 %\n  42   Rim       false false 0.794 0.0 dB     0.500 0.00 %\n  43   Crash     false false 0.794 0.0 dB     0.500 0.00 %\n  44   Tom 1     false false 0.794 0.0 dB     0.500 0.00 %\n  45   Tom 2     false false 0.794 0.0 dB     0.500 0.00 %\n  46   Tom 3     false false 0.794 0.0 dB     0.500 0.00 %\n  47   Tom 4     false false 0.794 0.0 dB     0.500 0.00 %\n  48   Ride 2    false false 0.630 -6.0 dB    0.500 0.00 %\n  49   Snare 2   false false 0.794 0.0 dB     0.500 0.00 %\n  50   Sn2 RmSht false false 0.794 0.0 dB     0.500 0.00 %\n  51   Ride 3    false false 0.794 0.0 dB     0.500 0.00 %\n\nRemote controls: page \"Perform\" (index 0 of 1, 2 page(s))\n  [0] LoPass: 1.000 (100 %)\n  [1] HiPass: 0.000 (0.00 %)\n  [2] Attack: 0.000 (0.00 %)\n  [3] Shorten: 0.000 (0.00 %)\n  [4] Pitch: 0.500 (0.00 %)\n  [5] Compress: 0.000 (0.00 %)\n  [6] Reverb: 0.000 (0.00 %)\n  [7] Output: 0.850 (+1.8 dB)",
+  "server_specific": false
+}

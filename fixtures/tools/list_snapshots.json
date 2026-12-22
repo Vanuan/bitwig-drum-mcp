@@ -1,0 +1,14 @@
+{
+  "tool": "list_snapshots",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "snapshots"
+  ],
+  "input": {
+    "slot": 999,
+    "limit": 3
+  },
+  "expected_output": "No snapshots found.",
+  "server_specific": false,
+  "note": "Deterministic no-result case; populated snapshot listing is covered by smoke."
+}

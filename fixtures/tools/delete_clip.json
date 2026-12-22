@@ -1,0 +1,38 @@
+{
+  "tool": "delete_clip",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "delete"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7
+  },
+  "expected_output": {
+    "ok": true,
+    "track": {
+      "index": 0,
+      "name": "Acoustic Drums Kit 3 Clean"
+    },
+    "slot": 7,
+    "existedBefore": false,
+    "deleted": false,
+    "snapshotId": "2026-12-22T17-10-02-022Z-acoustic-drums-kit-3-cle-slot7-63dcc"
+  },
+  "ignore_paths": [
+    "snapshotId"
+  ],
+  "write": true,
+  "preconditions": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7,
+    "slot_empty": true
+  },
+  "postconditions": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7,
+    "slot_empty": true
+  },
+  "server_specific": false,
+  "note": "Idempotent empty-slot deletion; success deletion of an occupied clip is covered by smoke."
+}

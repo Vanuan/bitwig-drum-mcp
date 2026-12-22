@@ -1,0 +1,16 @@
+{
+  "tool": "print_slot_to_arrangement",
+  "profile": "bitwig-drum-mcp-profile/v0",
+  "capabilities": [
+    "arrangement-print"
+  ],
+  "input": {
+    "track_name": "Acoustic Drums Kit 3 Clean",
+    "slot": 7
+  },
+  "expected_output": null,
+  "expect_error": true,
+  "expected_error_contains": "has no clip to print",
+  "server_specific": false,
+  "note": "Real-time print is destructive/audible; only the safe no-clip validation is a fixture. Success is covered by SMOKE_ARRANGEMENT=1."
+}

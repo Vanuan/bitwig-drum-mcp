@@ -1,0 +1,116 @@
+{
+  "tool": "list_scenes",
+  "profile": "bitwig-mcp-core/v0",
+  "capabilities": [
+    "scenes"
+  ],
+  "input": {},
+  "expected_output": {
+    "ok": true,
+    "backend": "bitwig",
+    "verification": "verified",
+    "data": {
+      "scenes": [
+        {
+          "index": 0,
+          "name": "Scene 1",
+          "occupied": true,
+          "occupiedTrackCount": 1
+        },
+        {
+          "index": 1,
+          "name": "Scene 2",
+          "occupied": true,
+          "occupiedTrackCount": 1
+        },
+        {
+          "index": 2,
+          "name": "Scene 3",
+          "occupied": true,
+          "occupiedTrackCount": 2
+        },
+        {
+          "index": 3,
+          "name": "Scene 4",
+          "occupied": true,
+          "occupiedTrackCount": 1
+        },
+        {
+          "index": 4,
+          "name": "Scene 5",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 5,
+          "name": "Scene 6",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 6,
+          "name": "Scene 7",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 7,
+          "name": "Scene 8",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 8,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 9,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 10,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 11,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 12,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 13,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 14,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        },
+        {
+          "index": 15,
+          "name": "",
+          "occupied": false,
+          "occupiedTrackCount": 0
+        }
+      ],
+      "count": 16
+    }
+  },
+  "server_specific": false,
+  "note": "List only; launch_scene is not exposed by the frozen v1 bridge and the scenes capability is not advertised as complete."
+}
