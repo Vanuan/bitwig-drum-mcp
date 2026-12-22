@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Python MCP server (drum-mcp) for Bitwig Studio 5.2 Drum Machine control and local audio DSP"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+  "bitwig-core-mcp",
   "mcp>=1.30,<2",
   "httpx>=0.29,<0.30",
   "pydantic>=2.14,<3",
@@ -39,5 +40,6 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [tool.uv.sources]
+bitwig-core-mcp = { path = "../bitwig-core-mcp" }
 torch = [{ index = "pytorch-cpu" }]
 torchaudio = [{ index = "pytorch-cpu" }]

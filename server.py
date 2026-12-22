@@ -77,26 +77,21 @@ def _canonical_tool(fn, *args, **kwargs) -> str:
     ),
 )
 def capabilities() -> str:
+    from bitwig_core_mcp import core as bitwig_core
+
     return _pretty(
-        {
-            "ok": True,
-            "backend": "bitwig",
-            "verification": "verified",
-            "data": {
-                "spec": "bitwig-mcp-core/v0",
-                "server": {"name": "drumsmcp", "version": "1.0.0"},
-                "backend": "bitwig",
-                "capabilities": ["health", "session", "transport", "tracks", "clip-slots"],
-                "profiles": ["bitwig-drum-mcp-profile/v0"],
-                "extensions": [
-                    "bitwig-mcp-ext-dsp/v0",
-                    "bitwig-mcp-ext-async/v0",
-                    "bitwig-mcp-ext-audio-warp/v0",
-                    "bitwig-mcp-ext-verification/v0",
-                ],
-                "conformance": "declared",
-            },
-        }
+        bitwig_core.capabilities_payload(
+            server_name="drumsmcp",
+            server_version="1.0.0",
+            profiles=["bitwig-drum-mcp-profile/v0"],
+            extensions=[
+                "bitwig-mcp-ext-dsp/v0",
+                "bitwig-mcp-ext-async/v0",
+                "bitwig-mcp-ext-audio-warp/v0",
+                "bitwig-mcp-ext-verification/v0",
+            ],
+            conformance="declared",
+        )
     )
 
 

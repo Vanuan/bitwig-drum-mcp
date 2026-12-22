@@ -4,6 +4,10 @@ One stdio `FastMCP` server for Bitwig Drum Machine control (over `httpx` to the 
 `127.0.0.1:8182`) and local CPU DSP. It owns kit-aware pad resolution, ASCII grid I/O, `.bwmcp`
 generation, clip snapshots, caches, and async jobs.
 
+The generic bridge client, track resolution, canonical core helpers, and core tool payloads come
+from the sibling [`bitwig-core-mcp`](../bitwig-core-mcp) package (declared as a local path source in
+`pyproject.toml`). Keep the sibling checkout next to this directory when running `uv sync`.
+
 Two-take vocal alignment lives in the separate `voice-mcp` server; import its `.bwmcp` output with
 `import_clip`.
 
@@ -38,7 +42,7 @@ Environment overrides used by `run.sh`:
 
 | Variable | Default |
 | --- | --- |
-| `DRUMSMCP_BASE_URL` | `http://127.0.0.1:8182` |
+| `BITWIG_MCP_BASE_URL` / `DRUMSMCP_BASE_URL` | `http://127.0.0.1:8182` (`BITWIG_MCP_BASE_URL` takes precedence) |
 | `DRUMSMCP_AUDIO_ROOT` | `~/Bitwig Studio/Projects/New 1/recordings` |
 | `DRUMSMCP_DSP_WORK_DIR` | `/tmp/drumsmcp-dsp` |
 | `DRUMSMCP_STATE_DIR` | `drum-mcp/state` |

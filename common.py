@@ -9,7 +9,13 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-import httpx
+from bitwig_core_mcp.bridge import (
+    BRIDGE_BASE,
+    BridgeError,
+    bridge_request,
+    bridge_track,
+    project_tempo,
+)
 
 AUDIO_ROOT = Path(
     os.environ.get(
@@ -32,7 +38,7 @@ PERSISTENT_SAMPLES_DIR = Path(
     os.environ.get("DRUMSMCP_SAMPLES_DIR", str(PROJECT_ROOT / "samples" / "drumsmcp"))
 ).expanduser()
 
-BRIDGE_BASE = os.environ.get("DRUMSMCP_BASE_URL", "http://127.0.0.1:8182").rstrip("/")
+
 
 
 def ensure_dir(path: Path) -> Path:
@@ -173,94 +179,3 @@ def round2(v: float) -> float:
 def round4(v: float) -> float:
     return round(float(v), 4)
 
-
-# ---------------------------------------------------------------------------
-# Bitwig bridge client (frozen v1 API over httpx)
-# ---------------------------------------------------------------------------
-
-class BridgeError(RuntimeError):
-    def __init__(self, message: str, status: int | None = None, code: str | None = None):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-
-
-def bridge_request(
-    method: str,
-    path: str,
-    query: dict | None = None,
-    body: dict | None = None,
-    timeout: float = 30.0,
-):
-    url = BRIDGE_BASE + path
-    params = None
-    if query:
-        params = {k: v for k, v in query.items() if v is not None}
-    try:
-        with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
-            resp = client.request(
-                method,
-                url,
-                params=params,
-                json=body if body is not None else None,
-                headers={"Connection": "close"},
-            )
-    except httpx.RequestError as e:
-        raise BridgeError(
-            f"Cannot reach the Bitwig bridge at {BRIDGE_BASE} ({e}). "
-            "Check that Bitwig is running and the DrumsMCP Bridge controller is enabled."
-        ) from None
-
-    text = resp.text
-    try:
-        data = resp.json() if text else {}
-    except ValueError:
-        raise BridgeError(
-            f"Bridge returned non-JSON ({resp.status_code}): {text[:200]}",
-            resp.status_code,
-            "bad_bridge_response",
-        ) from None
-    if resp.status_code >= 400 or data.get("ok") is False:
-        code = data.get("error") if isinstance(data.get("error"), str) else f"http_{resp.status_code}"
-        message = data.get("message") or f"Bridge request failed ({resp.status_code})"
-        raise BridgeError(f"Bridge HTTP {resp.status_code} [{code}]: {message}", resp.status_code, code)
-    return data
-
-
-def project_tempo(default: float | None = None) -> float | None:
-    """Live Bitwig project tempo (beats/minute) from GET /v1/session, or default."""
-    try:
-        session = bridge_request("GET", "/v1/session", timeout=8)
-        tempo = float(session.get("transport", {}).get("tempo"))
-        if tempo > 0 and math.isfinite(tempo):
-            return tempo
-    except Exception:
-        pass
-    return default
-
-
-def bridge_track(ref: dict) -> dict:
-    """Resolve a track via GET /v1/session like the TypeScript server does."""
-    session = bridge_request("GET", "/v1/session", timeout=15)
-    tracks = session.get("tracks", [])
-    track_index = ref.get("track_index")
-    track_name = ref.get("track_name")
-    if track_index is not None:
-        for t in tracks:
-            if t.get("index") == track_index:
-                return t
-        raise BridgeError(f"Track index {track_index} not found")
-    if track_name is not None:
-        exact = [t for t in tracks if t["name"].lower() == track_name.lower()]
-        hits = exact or [t for t in tracks if track_name.lower() in t["name"].lower()]
-        if len(hits) == 1:
-            return hits[0]
-        if not hits:
-            raise BridgeError(f"Track '{track_name}' not found")
-        raise BridgeError(f"Track name '{track_name}' is ambiguous")
-    drums = [t for t in tracks if t.get("hasDrumPads")]
-    if len(drums) == 1:
-        return drums[0]
-    if not drums:
-        raise BridgeError("No track with a Drum Machine found; set track_name or track_index")
-    raise BridgeError("Multiple drum tracks found; set track_name")

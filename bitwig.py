@@ -16,7 +16,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from common import AUDIO_ROOT, BridgeError, bridge_request
+from bitwig_core_mcp import core as bitwig_core
+from bitwig_core_mcp.bridge import BridgeError, bridge_health as _core_bridge_health, bridge_request
+
+from common import AUDIO_ROOT
 
 DEFAULT_TRACK = os.environ.get("DRUMSMCP_DEFAULT_TRACK")
 STATE_DIR = Path(
@@ -107,60 +110,11 @@ def resolve_track(
     track_index: int | None = None,
     require_drum_pads: bool = False,
 ) -> tuple[dict, dict]:
-    session = bridge_request("GET", "/v1/session", timeout=15)
-    tracks = session.get("tracks", [])
-
-    def check(track: dict) -> dict:
-        if require_drum_pads and not track.get("hasDrumPads"):
-            raise BridgeError(f'Track "{track["name"]}" has no Drum Machine device.', 400, "no_drum_device")
-        return track
-
-    if track_index is not None:
-        for t in tracks:
-            if t.get("index") == track_index:
-                return check(t), session
-        raise BridgeError(
-            f"Track index {track_index} not found. Tracks: "
-            + ", ".join(f"{t['index']}:{t['name']}" for t in tracks),
-            404,
-            "track_not_found",
-        )
-
-    wanted = track_name if track_name is not None else DEFAULT_TRACK
-    if wanted is not None:
-        exact = [t for t in tracks if t["name"].lower() == wanted.lower()]
-        hits = exact or [t for t in tracks if wanted.lower() in t["name"].lower()]
-        if len(hits) == 1:
-            return check(hits[0]), session
-        if len(hits) > 1:
-            raise BridgeError(
-                f'Track name "{wanted}" is ambiguous: '
-                + ", ".join(f"{t['index']}:{t['name']}" for t in hits),
-                400,
-                "ambiguous_track",
-            )
-        raise BridgeError(
-            f'Track "{wanted}" not found. Tracks: '
-            + ", ".join(f"{t['index']}:{t['name']}" for t in tracks),
-            404,
-            "track_not_found",
-        )
-
-    drums = [t for t in tracks if t.get("hasDrumPads")]
-    if len(drums) == 1:
-        return drums[0], session
-    if not drums:
-        raise BridgeError(
-            "No track with a Drum Machine was found; pass track_name or track_index explicitly.",
-            404,
-            "no_drum_track",
-        )
-    raise BridgeError(
-        "Multiple tracks have Drum Machine devices: "
-        + ", ".join(f"{t['index']}:{t['name']}" for t in drums)
-        + ". Pass track_name.",
-        400,
-        "ambiguous_track",
+    return bitwig_core.resolve_track(
+        track_name,
+        track_index,
+        require_drum_pads=require_drum_pads,
+        default_track=DEFAULT_TRACK,
     )
 
 
@@ -202,44 +156,7 @@ def resolve_pad(pads: list[dict], ref) -> dict:
 # Read-only formatting
 # ---------------------------------------------------------------------------
 
-def format_session(session: dict) -> str:
-    t = session.get("transport", {})
-    lines = [
-        f"Transport: {'playing' if t.get('playing') else 'stopped'} | "
-        f"tempo {t.get('tempoDisplayed') or str(t.get('tempo')) + ' BPM'} | "
-        f"{t.get('timeSignature', '?')}",
-        "",
-        "Tracks:",
-    ]
-    for tr in session.get("tracks", []):
-        flags = [("DRUMS" if tr.get("hasDrumPads") else tr.get("type", ""))]
-        if tr.get("mute"):
-            flags.append("muted")
-        if tr.get("solo"):
-            flags.append("solo")
-        if tr.get("armed"):
-            flags.append("armed")
-        lines.append(
-            f"  [{tr['index']}] {tr['name']} ({', '.join(f for f in flags if f)}) "
-            f"vol={float(tr.get('volume', 0)):.3f}"
-        )
-    scenes = session.get("scenes", [])
-    if scenes:
-        lines.append("")
-        lines.append("Scenes: " + ", ".join(f"{s['index']}:{s.get('name') or '(unnamed)'}" for s in scenes))
-    occupied = session.get("occupiedSlots", [])
-    lines.append("")
-    if occupied:
-        lines.append("Occupied clip slots:")
-        for s in occupied:
-            state = ", ".join(x for x in ("playing" if s.get("playing") else "", "queued" if s.get("queued") else "") if x)
-            lines.append(
-                f"  track [{s['trackIndex']}] \"{s['trackName']}\" slot {s['slot']}: "
-                f"\"{s.get('name') or '(unnamed)'}\"" + (f" [{state}]" if state else "")
-            )
-    else:
-        lines.append("Occupied clip slots: none")
-    return "\n".join(lines)
+
 
 
 def format_kit(kit: dict) -> str:
@@ -272,73 +189,30 @@ def format_kit(kit: dict) -> str:
     return "\n".join(lines)
 
 
-def _canonical_ok(data: dict, verification: str = "verified") -> dict:
-    return {
-        "ok": True,
-        "backend": "bitwig",
-        "verification": verification,
-        "data": data,
-    }
+_canonical_ok = bitwig_core.canonical_ok
 
 
 def bridge_health() -> dict:
-    return bridge_request("GET", "/v1/health", timeout=10)
+    return _core_bridge_health()
 
 
 def server_status() -> dict:
     """Canonical structured health/status wrapper for bitwig-mcp-core/v0."""
-    health = bridge_request("GET", "/v1/health", timeout=10)
-    data = dict(health)
-    data.pop("ok", None)
-    data["connected"] = True
-    return _canonical_ok(data)
+    return bitwig_core.server_status()
 
 
 def get_session() -> str:
-    return format_session(bridge_request("GET", "/v1/session", timeout=15))
+    return bitwig_core.get_session()
 
 
 def list_tracks() -> dict:
     """Canonical structured track list for bitwig-mcp-core/v0."""
-    session = bridge_request("GET", "/v1/session", timeout=15)
-    tracks = []
-    for tr in session.get("tracks", []):
-        tracks.append(
-            {
-                "index": tr.get("index"),
-                "name": tr.get("name"),
-                "type": tr.get("type"),
-                "hasDrumPads": bool(tr.get("hasDrumPads")),
-                "mute": bool(tr.get("mute")),
-                "solo": bool(tr.get("solo")),
-                "volume": tr.get("volume"),
-            }
-        )
-    return _canonical_ok({"tracks": tracks, "count": len(tracks)})
+    return bitwig_core.list_tracks()
 
 
 def list_scenes() -> dict:
     """Canonical structured scene list for bitwig-mcp-core/v0."""
-    session = bridge_request("GET", "/v1/session", timeout=15)
-    occupied_by_scene: dict[int, list[int]] = {}
-    for slot in session.get("occupiedSlots", []):
-        scene_index = slot.get("slot")
-        if scene_index is None:
-            continue
-        occupied_by_scene.setdefault(int(scene_index), []).append(slot.get("trackIndex"))
-    scenes = []
-    for sc in session.get("scenes", []):
-        index = sc.get("index")
-        occupied_tracks = occupied_by_scene.get(int(index), []) if index is not None else []
-        scenes.append(
-            {
-                "index": index,
-                "name": sc.get("name"),
-                "occupied": bool(occupied_tracks),
-                "occupiedTrackCount": len(occupied_tracks),
-            }
-        )
-    return _canonical_ok({"scenes": scenes, "count": len(scenes)})
+    return bitwig_core.list_scenes()
 
 
 def launch_clip(
@@ -347,21 +221,9 @@ def launch_clip(
     track_index: int | None = None,
 ) -> dict:
     """Canonical structured clip-launch wrapper for bitwig-mcp-core/v0."""
-    track, _ = resolve_track(track_name, track_index)
-    res = transport(action="launchClip", track_index=track["index"], slot=slot)
-    verification = "verified" if "launched" in res else "acknowledged"
-    return {
-        "ok": True,
-        "backend": "bitwig",
-        "verification": verification,
-        "data": {
-            "track": {"index": track["index"], "name": track["name"]},
-            "slot": int(slot),
-            "launched": res.get("launched"),
-            "transport": res.get("transport", {}),
-            "action": res.get("action", "launchClip"),
-        },
-    }
+    return bitwig_core.launch_clip(
+        slot, track_name, track_index, default_track=DEFAULT_TRACK
+    )
 
 
 def inspect_drum_kit(track_name: str | None = None, track_index: int | None = None) -> str:
@@ -1012,49 +874,7 @@ def delete_clip(
     }
 
 
-def transport(
-    action: str,
-    tempo: float | None = None,
-    beats: float | None = None,
-    enabled: bool | None = None,
-    track_name: str | None = None,
-    track_index: int | None = None,
-    slot: int | None = None,
-) -> dict:
-    act = (action or "").strip()
-    if not act:
-        raise BridgeError("action is required", 400, "bad_request")
-    act_norm = act.lower().replace("_", "")
-    if act_norm == "settempo" and (tempo is None or not (20 <= tempo <= 999)):
-        raise BridgeError("tempo must be between 20 and 999", 400, "bad_request")
-    if act_norm in ("setposition", "setpositionbeats"):
-        if beats is None or not math.isfinite(float(beats)) or float(beats) < 0:
-            raise BridgeError("beats must be a finite number >= 0 for setPosition", 400, "bad_request")
-    if act_norm in ("arrangerrecord", "setarrangerrecord") and enabled is None:
-        raise BridgeError("enabled (boolean) is required for arrangerRecord", 400, "bad_request")
-    if act_norm == "launchclip":
-        if slot is None or int(slot) < 0:
-            raise BridgeError("slot >= 0 is required for launchClip", 400, "bad_request")
-        if track_name is None and track_index is None:
-            raise BridgeError("track_name or track_index is required for launchClip", 400, "bad_request")
-    body: dict = {"action": act}
-    if tempo is not None:
-        body["tempo"] = float(tempo)
-    if beats is not None:
-        body["beats"] = float(beats)
-    if enabled is not None:
-        body["enabled"] = bool(enabled)
-    if track_name is not None:
-        body["trackName"] = track_name
-    if track_index is not None:
-        body["trackIndex"] = int(track_index)
-    if slot is not None:
-        body["slot"] = int(slot)
-    res = bridge_request("POST", "/v1/transport", body=body, timeout=15)
-    out = dict(res)
-    out.setdefault("ok", True)
-    out.setdefault("action", act)
-    return out
+transport = bitwig_core.transport
 
 
 def _print_preflight(session: dict, target_index: int, stop_other_launcher_tracks: bool) -> tuple[dict, list[str]]:
