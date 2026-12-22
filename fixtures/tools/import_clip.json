@@ -50,5 +50,5 @@
     }
   ],
   "server_specific": false,
-  "note": "Input path is resolved relative to the repository root; run the server with cwd at the repository root."
+  "note": "Input path is resolved relative to the repository root; run the server with cwd at the repository root. The MIDI fixture intentionally contains no tempo/time-signature meta events so Bitwig does not show its 'import tempo automation?' prompt."
 }
