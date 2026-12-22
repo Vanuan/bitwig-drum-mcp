@@ -1,0 +1,43 @@
+[project]
+name = "drumsmcp"
+version = "1.0.0"
+description = "Python MCP server (drum-mcp) for Bitwig Studio 5.2 Drum Machine control and local audio DSP"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "mcp>=1.30,<2",
+  "httpx>=0.29,<0.30",
+  "pydantic>=2.14,<3",
+  "numpy>=2.5,<2.6",
+  "scipy>=1.18,<1.19",
+  "soundfile>=0.14,<0.15",
+  "librosa>=1.0,<1.1",
+  "torch>=2.16.0,<2.17",
+  "torchaudio>=2.11.1,<2.12",
+  "demucs>=4.1,<4.2",
+  "beat-this>=1.1,<1.2",
+  "pytsmod>=0.3.8,<0.4",
+  "basic-pitch==0.4.0",
+  "onnxruntime>=1.32,<1.33",
+  "mir-eval>=0.8,<0.9",
+  "pretty-midi>=0.2.11,<0.3",
+  "resampy>=0.4.2,<0.4.3",
+  # resampy (used by basic-pitch/torch import paths) still imports pkg_resources,
+  # which was removed from setuptools 81+.
+  "setuptools<81",
+]
+
+[tool.uv]
+package = false
+# Linux x86_64 target; tensorflow/tf-macos are not used because Basic Pitch runs
+# its bundled ONNX model (nmp.onnx) via onnxruntime.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+exclude-dependencies = ["tensorflow", "tensorflow-macos", "coremltools", "tflite-runtime"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchaudio = [{ index = "pytorch-cpu" }]

@@ -1,0 +1,594 @@
+"""Stdio smoke test for the drum-mcp Python MCP server.
+
+Generates synthetic /tmp WAVs (drum groove + a guide vocal take used as a comparison
+target), then exercises both the Bitwig bridge tools and the DSP tools over MCP stdio.
+
+Bitwig tests use slot 7 on the default drum track and clean up after themselves.
+They expect slot 7 to be empty at the start. Set SMOKE_BITWIG=1 to also exercise
+push_drum_pattern_to_bitwig (writes and deletes slot 7).
+"""
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SERVER_DIR = HERE.parent
+TRACK = os.environ.get("TRACK_NAME", "Acoustic Drums Kit 3 Clean")
+SLOT = int(os.environ.get("SLOT", "7"))
+
+
+def make_fixtures():
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import butter, sosfilt
+
+    sr = 44100
+    bpm = 120.0
+    beat = 60.0 / bpm
+    y = np.zeros(int(sr * (4 * beat + 0.5)), dtype=np.float32)
+    rng = np.random.default_rng(7)
+
+    def add(sig, t):
+        i = int(t * sr)
+        n = min(len(sig), len(y) - i)
+        y[i : i + n] += sig[:n]
+
+    def kick():
+        n = int(0.2 * sr)
+        t = np.arange(n) / sr
+        f = np.linspace(120, 48, n)
+        ph = 2 * np.pi * np.cumsum(f) / sr
+        return (np.sin(ph) * np.exp(-t / 0.045)).astype(np.float32)
+
+    def snare():
+        n = int(0.18 * sr)
+        t = np.arange(n) / sr
+        noise = rng.standard_normal(n).astype(np.float32)
+        sos = butter(2, [800 / (sr / 2), 6000 / (sr / 2)], btype="band", output="sos")
+        b = sosfilt(sos, noise)
+        return ((0.7 * b + 0.5 * np.sin(2 * np.pi * 190 * t)) * np.exp(-t / 0.055)).astype(np.float32)
+
+    def hat(open_=False):
+        n = int((0.28 if open_ else 0.06) * sr)
+        t = np.arange(n) / sr
+        noise = rng.standard_normal(n).astype(np.float32)
+        sos = butter(4, 6000 / (sr / 2), btype="high", output="sos")
+        b = sosfilt(sos, noise)
+        return (b * np.exp(-t / (0.10 if open_ else 0.018))).astype(np.float32)
+
+    for b in range(4):
+        add(kick(), b * beat)
+        if b in (1, 3):
+            add(snare(), b * beat)
+        for half in range(2):
+            add(hat(open_=(b == 3 and half == 1)), b * beat + half * beat / 2)
+    drums = "/tmp/drumsmcp-smoke-drums.wav"
+    sf.write(drums, y, sr)
+    drums_lead = "/tmp/drumsmcp-smoke-drums-lead.wav"
+    sf.write(drums_lead, np.concatenate([np.zeros(int(0.5 * sr), dtype=np.float32), y]), sr)
+
+    vsr = 22050
+    dur = 10.0
+
+    def make_vocal(delays):
+        out = np.zeros(int(vsr * dur), dtype=np.float32)
+        vrng = np.random.default_rng(3)
+        for i, (t0, delay) in enumerate(zip([1.0, 2.8, 4.6, 6.4, 8.2], delays)):
+            t2 = t0 + delay
+            n = int(0.55 * vsr)
+            tt = np.arange(n) / vsr
+            f0 = 160 + 20 * i
+            tone = (
+                np.sin(2 * np.pi * f0 * tt)
+                + 0.5 * np.sin(2 * np.pi * 2 * f0 * tt)
+                + 0.3 * np.sin(2 * np.pi * 3 * f0 * tt)
+            ).astype(np.float32)
+            env = np.sin(np.pi * np.clip(tt / 0.55, 0, 1)) ** 2
+            sig = tone * env.astype(np.float32)
+            noise = (vrng.standard_normal(int(0.04 * vsr)) * 0.5).astype(np.float32)
+            sig[: min(len(noise), len(sig))] += noise[: min(len(noise), len(sig))]
+            st = int(t2 * vsr)
+            if st + len(sig) < len(out):
+                out[st : st + len(sig)] += 0.35 * sig
+        return out
+
+    guide = "/tmp/drumsmcp-smoke-guide.wav"
+    sf.write(guide, make_vocal([0, 0, 0, 0, 0]), vsr)
+    return drums, drums_lead, guide
+
+
+async def run():
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    drums, drums_lead, guide = make_fixtures()
+    params = StdioServerParameters(
+        command=str(SERVER_DIR / "run.sh"),
+        args=[],
+        env={**os.environ},
+    )
+    failures = []
+
+    def check(label, cond, detail=""):
+        if cond:
+            print(f"PASS {label}" + (f" :: {str(detail)[:200]}" if detail else ""))
+        else:
+            failures.append(label)
+            print(f"FAIL {label} :: {str(detail)[:500]}")
+
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            names = sorted(t.name for t in tools.tools)
+            expected = sorted(
+                [
+                    "capabilities",
+                    "bridge_health",
+                    "server_status",
+                    "get_session",
+                    "list_tracks",
+                    "list_scenes",
+                    "launch_clip",
+                    "inspect_drum_kit",
+                    "set_drum_params",
+                    "read_drum_pattern",
+                    "write_drum_pattern",
+                    "import_clip",
+                    "delete_clip",
+                    "transport",
+                    "print_slot_to_arrangement",
+                    "restore_snapshot",
+                    "list_snapshots",
+                    "dsp_status",
+                    "extract_drum_pattern",
+                    "push_drum_pattern_to_bitwig",
+                    "analyze_audio",
+                    "compare_tracks",
+                    "start_job",
+                    "get_job_status",
+                ]
+            )
+            check("tools/list", names == expected, names)
+
+            async def call(name, args):
+                res = await session.call_tool(name, args)
+                txt = res.content[0].text if res.content else ""
+                return res, txt
+
+            # ---------------- DSP tools ----------------
+            res, txt = await call("capabilities", {})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            cap = data.get("data", {})
+            check(
+                "capabilities",
+                (not res.isError)
+                and cap.get("spec") == "bitwig-mcp-core/v0"
+                and cap.get("profiles") == ["bitwig-drum-mcp-profile/v0"]
+                and "health" in cap.get("capabilities", [])
+                and "transport" in cap.get("capabilities", []),
+                txt[:400],
+            )
+
+            # ---------------- DSP tools ----------------
+            res, txt = await call("dsp_status", {})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "dsp_status",
+                (not res.isError)
+                and bool(data.get("ok"))
+                and data.get("versions", {}).get("torchCuda") is False,
+                txt[:400],
+            )
+
+            res, txt = await call(
+                "extract_drum_pattern", {"wav_path": drums, "target_bpm": 120, "sensitivity": 0.6}
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            counts = data.get("classCounts", {})
+            check(
+                "extract_drum_pattern",
+                (not res.isError)
+                and counts.get("kick") == 4
+                and counts.get("snare") == 2
+                and counts.get("hh_closed", 0) >= 1
+                and counts.get("hh_open") == 1,
+                txt,
+            )
+
+            res, txt = await call("compare_tracks", {"ref_wav": drums, "target_wav": guide})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "compare_tracks",
+                (not res.isError) and "tempo" in data and "spectral" in data,
+                txt[:400],
+            )
+
+            # Anchor + section-cropping audits on a take with 0.5 s leading silence.
+            res, txt = await call(
+                "extract_drum_pattern",
+                {
+                    "wav_path": drums_lead,
+                    "target_bpm": 120,
+                    "sensitivity": 0.6,
+                    "anchor": "file_start",
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            fh = data.get("firstHits") or []
+            check(
+                "extract anchor=file_start",
+                (not res.isError)
+                and data.get("anchor") == "file_start"
+                and abs(float(data.get("beatOriginSec", -1))) < 1e-6
+                and bool(fh)
+                and 0.8 <= float(fh[0].get("beats", -1)) <= 1.2,
+                txt[:350],
+            )
+            res, txt = await call(
+                "extract_drum_pattern",
+                {
+                    "wav_path": drums_lead,
+                    "target_bpm": 120,
+                    "sensitivity": 0.6,
+                    "anchor": "first_downbeat",
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            fh = data.get("firstHits") or []
+            check(
+                "extract anchor=first_downbeat",
+                (not res.isError)
+                and data.get("anchor") == "first_downbeat"
+                and 0.4 <= float(data.get("beatOriginSec", -1)) <= 0.65
+                and bool(fh)
+                and float(fh[0].get("beats", 9)) <= 0.15,
+                txt[:350],
+            )
+            res, txt = await call(
+                "extract_drum_pattern",
+                {
+                    "wav_path": drums_lead,
+                    "target_bpm": 120,
+                    "sensitivity": 0.6,
+                    "start_sec": 0.5,
+                    "end_sec": 2.0,
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            sl = data.get("slice") or {}
+            check(
+                "extract section crop",
+                (not res.isError)
+                and sl.get("cropped") is True
+                and abs(float(sl.get("durationSec", 0)) - 1.5) < 0.05
+                and int(data.get("hitCount", 0)) > 0,
+                txt[:350],
+            )
+            res, txt = await call(
+                "analyze_audio",
+                {
+                    "wav_path": drums_lead,
+                    "run_stems": False,
+                    "transcribe_midi": False,
+                    "start_sec": 0.5,
+                    "end_sec": 2.0,
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            sl = data.get("slice") or {}
+            check(
+                "analyze_audio section crop",
+                (not res.isError)
+                and sl.get("cropped") is True
+                and abs(float(sl.get("durationSec", 0)) - 1.5) < 0.05
+                and abs(float(data.get("basic", {}).get("durationSec", 0)) - 1.5) < 0.1,
+                txt[:350],
+            )
+
+            res, txt = await call(
+                "start_job",
+                {
+                    "operation": "compare_tracks",
+                    "parameters": {"ref_wav": drums, "target_wav": guide},
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            jid = data.get("jobId")
+            job_data = {}
+            for _ in range(20):
+                res2, txt2 = await call(
+                    "get_job_status", {"job_id": jid, "wait_seconds": 2}
+                )
+                job_data = json.loads(txt2) if txt2.startswith("{") else {}
+                if job_data.get("status") in ("completed", "error"):
+                    break
+            check(
+                "async job start_job/get_job_status",
+                bool(jid)
+                and job_data.get("status") == "completed"
+                and "tempo" in (job_data.get("result") or {}),
+                txt2[:400],
+            )
+
+            # ---------------- Bitwig bridge tools ----------------
+            res, txt = await call("bridge_health", {})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "bridge_health",
+                (not res.isError)
+                and data.get("ok") is True
+                and data.get("apiVersion") == 19
+                and "positionBeats" in data.get("transport", {})
+                and "arrangerRecordEnabled" in data.get("transport", {}),
+                txt[:300],
+            )
+            orig_position = data.get("transport", {}).get("positionBeats", 0.0)
+
+            res, txt = await call("server_status", {})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            status_data = data.get("data", {})
+            check(
+                "server_status",
+                (not res.isError)
+                and data.get("ok") is True
+                and status_data.get("connected") is True
+                and status_data.get("apiVersion") == 19
+                and "transport" in status_data,
+                txt[:400],
+            )
+
+            res, txt = await call("get_session", {})
+            check("get_session", (not res.isError) and TRACK in txt, txt[:300])
+
+            res, txt = await call("list_tracks", {})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            tracks = data.get("data", {}).get("tracks", [])
+            check(
+                "list_tracks",
+                (not res.isError)
+                and data.get("ok") is True
+                and any(t.get("name") == TRACK for t in tracks),
+                txt[:400],
+            )
+
+            res, txt = await call("list_scenes", {})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            scenes = data.get("data", {}).get("scenes", [])
+            check(
+                "list_scenes",
+                (not res.isError)
+                and data.get("ok") is True
+                and len(scenes) > 0
+                and any(s.get("index") == 0 for s in scenes),
+                txt[:400],
+            )
+
+            res, txt = await call("launch_clip", {"track_name": TRACK, "slot": -1})
+            check(
+                "launch_clip rejects invalid slot",
+                res.isError is True and "bad_request" in txt,
+                txt,
+            )
+
+            # New additive transport actions (safe round-trips).
+            res, txt = await call("transport", {"action": "setPosition", "beats": 1.0})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "transport setPosition",
+                (not res.isError)
+                and abs(float(data.get("transport", {}).get("positionBeats", -1)) - 1.0) < 0.5,
+                txt[:300],
+            )
+            res, txt = await call("transport", {"action": "setPosition", "beats": orig_position})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check("transport restore position", not res.isError, txt[:200])
+
+            res, txt = await call("transport", {"action": "arrangerRecord", "enabled": True})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "transport arrangerRecord on",
+                (not res.isError)
+                and data.get("transport", {}).get("arrangerRecordEnabled") is True,
+                txt[:300],
+            )
+            res, txt = await call("transport", {"action": "arrangerRecord", "enabled": False})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "transport arrangerRecord off",
+                (not res.isError)
+                and data.get("transport", {}).get("arrangerRecordEnabled") is False,
+                txt[:300],
+            )
+            res, txt = await call("transport", {"action": "returnToArrangement"})
+            check("transport returnToArrangement", not res.isError, txt[:200])
+
+            res, txt = await call("inspect_drum_kit", {"track_name": TRACK})
+            check(
+                "inspect_drum_kit",
+                (not res.isError) and "Kick" in txt and "Remote controls" in txt,
+                txt[:300],
+            )
+
+            res, txt = await call(
+                "set_drum_params", {"track_name": TRACK, "pad_name": "Rim", "mute": True}
+            )
+            check("set_drum_params mute", (not res.isError) and "mute=true" in txt, txt)
+            res, txt = await call(
+                "set_drum_params", {"track_name": TRACK, "pad_name": "Rim", "mute": False}
+            )
+            check("set_drum_params unmute", (not res.isError) and "mute=false" in txt, txt)
+
+            res, txt = await call("read_drum_pattern", {"track_name": TRACK, "slot": SLOT})
+            if "is empty" not in txt:
+                raise RuntimeError(f"Slot {SLOT} on '{TRACK}' is not empty: {txt}")
+            check("slot empty", True, txt)
+
+            res, txt = await call(
+                "write_drum_pattern",
+                {
+                    "track_name": TRACK,
+                    "slot": SLOT,
+                    "step_beats": 0.25,
+                    "grid": {
+                        "Kick": "x...x...x...x...",
+                        "Snare 1": "....x.......x...",
+                        "HH Closed": "x.x.x.x.x.x.x.x.",
+                    },
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "write_drum_pattern (grid)",
+                (not res.isError) and data.get("notesWritten") == 14 and data.get("sync") == "grid",
+                txt,
+            )
+
+            res, txt = await call(
+                "read_drum_pattern",
+                {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+            )
+            check(
+                "read_drum_pattern (after grid write)",
+                (not res.isError)
+                and "Kick" in txt
+                and "Snare 1" in txt
+                and "Notes: 14" in txt,
+                txt,
+            )
+
+            if os.environ.get("SMOKE_ARRANGEMENT") == "1":
+                res, txt = await call(
+                    "print_slot_to_arrangement",
+                    {
+                        "slot": SLOT,
+                        "track_name": TRACK,
+                        "start_beats": 1000.0,
+                        "end_beats": 1004.0,
+                        "timeout_sec": 20.0,
+                    },
+                )
+                data = json.loads(txt) if txt.startswith("{") else {}
+                check(
+                    "print_slot_to_arrangement",
+                    (not res.isError)
+                    and data.get("ok") is True
+                    and abs(float(data.get("stopMarginBeats", -1)) - 0.03) < 1e-6
+                    and "preflight" in data,
+                    txt[:400],
+                )
+                # Revert the test recording and restore the pre-test playhead.
+                res, txt = await call("transport", {"action": "undo"})
+                check("print undo", not res.isError, txt[:200])
+                res, txt = await call(
+                    "transport", {"action": "setPosition", "beats": orig_position}
+                )
+                check("print restore position", not res.isError, txt[:200])
+
+            res, txt = await call(
+                "write_drum_pattern",
+                {"track_name": TRACK, "slot": SLOT, "grid": {"Kick": "x..."}},
+            )
+            check(
+                "overwrite=false refused",
+                res.isError is True and ("slot_occupied" in txt or "already contains" in txt),
+                txt,
+            )
+
+            res, txt = await call(
+                "write_drum_pattern",
+                {
+                    "track_name": TRACK,
+                    "slot": SLOT,
+                    "overwrite": True,
+                    "name": "Smoke Groove",
+                    "swing": 0.2,
+                    "seed": 42,
+                    "grid": {
+                        "Kick": "x...x...x...x...",
+                        "Snare 1": "....x.......x...",
+                    },
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "write_drum_pattern (import+swing)",
+                (not res.isError) and data.get("sync") == "import" and data.get("notesWritten") == 6,
+                txt,
+            )
+
+            res, txt = await call("transport", {"action": "undo"})
+            check("transport undo", not res.isError, txt)
+
+            res, txt = await call(
+                "read_drum_pattern",
+                {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+            )
+            check("undo restored grid clip", (not res.isError) and "Notes: 14" in txt, txt)
+
+            res, txt = await call("delete_clip", {"track_name": TRACK, "slot": SLOT})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check("delete_clip", (not res.isError) and data.get("deleted") is True, txt)
+            delete_snapshot_id = data.get("snapshotId")
+
+            res, txt = await call("read_drum_pattern", {"track_name": TRACK, "slot": SLOT})
+            check("slot empty after delete", (not res.isError) and "is empty" in txt, txt)
+
+            if delete_snapshot_id:
+                res, txt = await call("restore_snapshot", {"snapshot_id": delete_snapshot_id})
+                check(
+                    "restore_snapshot",
+                    (not res.isError) and "Restored snapshot" in txt,
+                    txt,
+                )
+                res, txt = await call(
+                    "read_drum_pattern",
+                    {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+                )
+                check(
+                    "restored pattern matches",
+                    (not res.isError) and "Notes: 14" in txt and "Kick" in txt,
+                    txt,
+                )
+                res, txt = await call(
+                    "list_snapshots", {"track_name": TRACK, "slot": SLOT, "limit": 3}
+                )
+                check("list_snapshots", (not res.isError) and "slot" in txt, txt)
+                res, txt = await call("delete_clip", {"track_name": TRACK, "slot": SLOT})
+                data = json.loads(txt) if txt.startswith("{") else {}
+                check("delete_clip cleanup", (not res.isError) and data.get("deleted") is True, txt)
+
+            if os.environ.get("SMOKE_BITWIG") == "1":
+                res, txt = await call("extract_drum_pattern", {"wav_path": drums, "target_bpm": 120})
+                pid = json.loads(txt)["patternId"]
+                res, txt = await call(
+                    "push_drum_pattern_to_bitwig",
+                    {
+                        "pattern_id": pid,
+                        "slot": SLOT,
+                        "track_name": TRACK,
+                        "length_beats": 4,
+                        "overwrite": True,
+                    },
+                )
+                data = json.loads(txt) if txt.startswith("{") else {}
+                check(
+                    "push_drum_pattern_to_bitwig",
+                    (not res.isError) and data.get("ok") is True,
+                    txt[:400],
+                )
+                res, txt = await call("delete_clip", {"track_name": TRACK, "slot": SLOT})
+                data = json.loads(txt) if txt.startswith("{") else {}
+                check("push cleanup", (not res.isError) and data.get("deleted") is True, txt)
+
+    if failures:
+        print("FAILURES:", failures)
+        sys.exit(1)
+    print("MCP smoke test OK")
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
