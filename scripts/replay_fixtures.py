@@ -71,7 +71,8 @@ def _json_from_error_text(text: str):
         return None
 
 
-async def run(fixtures_dir: Path, result_path: Path | None, include_writes: bool):
+async def run(fixtures_dir: Path, result_path: Path | None, include_writes: bool,
+              repository: str | None = None, commit: str | None = None):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -220,8 +221,8 @@ async def run(fixtures_dir: Path, result_path: Path | None, include_writes: bool
         "server": {
             "name": declared.get("server", {}).get("name", "drumsmcp"),
             "version": declared.get("server", {}).get("version"),
-            "repository": None,
-            "commit": None,
+            "repository": repository,
+            "commit": commit,
             "transport": "stdio",
             **server_meta,
             "os": platform.platform(),
@@ -240,8 +241,8 @@ async def run(fixtures_dir: Path, result_path: Path | None, include_writes: bool
             "summary": summary,
         },
         "notes": [
-            "clip-notes is not advertised: /v1/clip/grid is generic in source and live read, but the baseline session has no non-drum MIDI instrument track for a live generic write proof.",
-            "scenes is not advertised as a complete capability because launch_scene is not exposed by the frozen bridge; list_scenes is still fixture-tested.",
+            "clip-notes is implemented via the generic /v1/clip/grid endpoints; live write/readback was verified on the Drum Machine track. The baseline session has no non-drum MIDI instrument track for a separate non-drum live proof.",
+            "scenes and generic devices are implemented via bridge 1.2.0 (/v1/scene, /v1/devices, /v1/device/param); this fixture suite covers the Drum Machine profile and the 16-tool fixture set.",
         ],
     }
 
@@ -261,8 +262,12 @@ def main() -> int:
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
     parser.add_argument("--result", type=Path, default=None)
     parser.add_argument("--include-writes", action="store_true")
+    parser.add_argument("--repository", default=None)
+    parser.add_argument("--commit", default=None)
     args = parser.parse_args()
-    return asyncio.run(run(args.fixtures, args.result, args.include_writes))
+    return asyncio.run(
+        run(args.fixtures, args.result, args.include_writes, args.repository, args.commit)
+    )
 
 
 if __name__ == "__main__":
