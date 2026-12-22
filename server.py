@@ -131,6 +131,20 @@ def get_session() -> str:
 
 
 @mcp.tool(
+    title="Current project",
+    description=(
+        "Return the currently opened Bitwig project: name from the host, modified flag, "
+        "resolved .bwproject path, project directory, recordings directory, and samples "
+        "directory. Read-only. Path resolution searches DRUMSMCP_PROJECTS_ROOT / "
+        "BITWIG_MCP_PROJECTS_ROOT, ~/Bitwig Studio/Projects, and the host's recent-project "
+        "list. pathResolved=false means the project file was not found on disk."
+    ),
+)
+def get_project() -> str:
+    return _canonical_tool(bitwig.get_project)
+
+
+@mcp.tool(
     title="List tracks (canonical)",
     description=(
         "Structured bitwig-mcp-core/v0 track list: index, name, type, Drum Machine flag, "

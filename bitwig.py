@@ -205,6 +205,11 @@ def get_session() -> str:
     return bitwig_core.get_session()
 
 
+def get_project() -> dict:
+    """Current opened Bitwig project and resolved project paths."""
+    return bitwig_core.get_project()
+
+
 def list_tracks() -> dict:
     """Canonical structured track list for bitwig-mcp-core/v0."""
     return bitwig_core.list_tracks()

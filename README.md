@@ -44,6 +44,7 @@ Environment overrides used by `run.sh`:
 | --- | --- |
 | `BITWIG_MCP_BASE_URL` / `DRUMSMCP_BASE_URL` | `http://127.0.0.1:8182` (`BITWIG_MCP_BASE_URL` takes precedence) |
 | `DRUMSMCP_AUDIO_ROOT` | `~/Bitwig Studio/Projects/New 1/recordings` |
+| `DRUMSMCP_PROJECTS_ROOT` / `BITWIG_MCP_PROJECTS_ROOT` | optional project search roots for `get_project` path resolution |
 | `DRUMSMCP_DSP_WORK_DIR` | `/tmp/drumsmcp-dsp` |
 | `DRUMSMCP_STATE_DIR` | `drum-mcp/state` |
 | `DRUMSMCP_PROJECT_ROOT` | parent of `DRUMSMCP_AUDIO_ROOT` (project folder) |
@@ -60,6 +61,7 @@ Environment overrides used by `run.sh`:
 | `bridge_health` | Host/app/API version, importer extension, transport state. |
 | `server_status` | Canonical structured status envelope for `bitwig-mcp-core/v0` (wraps bridge health). |
 | `get_session` | Transport, tracks (Drum Machine flag, mute/solo/volume), scenes, occupied slots. |
+| `get_project` | Current opened project: `name`, `modified`, resolved `.bwproject` `path`, `projectDir`, `recordingsDir`, `samplesDir` (with existence flags). Read-only. |
 | `list_tracks` | Canonical structured track list (index, name, type, Drum Machine flag, mute/solo/volume). |
 | `list_scenes` | Canonical structured scene list (index, name, occupation summary). |
 | `launch_clip` | Canonical structured Clip Launcher slot launch (`slot`, optional track selector). |
