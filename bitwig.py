@@ -794,6 +794,23 @@ def list_snapshots(track_name: str | None = None, slot: int | None = None, limit
     return out[:limit]
 
 
+def _restore_clip_container(track_index: int, slot: int, clip: dict | None) -> dict | None:
+    """Apply stored clip-container fields through the public-API endpoint."""
+    if not clip:
+        return None
+    body: dict = {"trackIndex": track_index, "slot": slot}
+    for key in ("loopStart", "loopLength", "playStart", "playStop", "loopEnabled", "name"):
+        value = clip.get(key)
+        if value is not None:
+            body[key] = value
+    if len(body) == 2:
+        return None
+    try:
+        return bridge_request("POST", "/v1/clip/properties", body=body, timeout=20)
+    except Exception as e:
+        return {"ok": False, "message": str(e)}
+
+
 def restore_snapshot(snapshot_id: str) -> str:
     snap = load_snapshot(snapshot_id)
     track, _ = resolve_track(track_index=snap["trackIndex"])
@@ -825,9 +842,23 @@ def restore_snapshot(snapshot_id: str) -> str:
                 res.get("name") or (snap.get("clip") or {}).get("name") or "",
                 res.get("loopLength"),
             )
+            container = _restore_clip_container(snap["trackIndex"], slot, snap.get("clip"))
+            extra = ""
+            if container and container.get("ok"):
+                extra = (
+                    f' Container restored (loopStart={container.get("loopStart")}, '
+                    f'loopLength={container.get("loopLength")}, '
+                    f'playStart={container.get("playStart")}, '
+                    f'playStop={container.get("playStop")}, '
+                    f'loopEnabled={container.get("loopEnabled")}, '
+                    f'name="{container.get("name", "")}").'
+                )
+            elif container and not container.get("ok"):
+                extra = f' Container restore failed: {container.get("message")}'
             return (
                 f'Restored snapshot {snap["id"]} by re-importing {source} into "{track["name"]}" '
                 f'slot {slot} (clip "{res.get("name", "")}", loopLength={res.get("loopLength")}).'
+                + extra
             )
         except Exception:
             pass
@@ -868,11 +899,22 @@ def restore_snapshot(snapshot_id: str) -> str:
         timeout=25,
     )
     clear_clip_source(snap["trackIndex"], slot)
+    container = _restore_clip_container(snap["trackIndex"], slot, snap.get("clip"))
     loop = (res.get("clip") or {}).get("loopLength", snap.get("loopLengthBeats"))
+    extra = ""
+    if container and container.get("ok"):
+        loop = container.get("loopLength", loop)
+        extra = (
+            f' Container restored (name="{container.get("name", "")}", '
+            f'loopStart={container.get("loopStart")}, playStart={container.get("playStart")}, '
+            f'playStop={container.get("playStop")}, loopEnabled={container.get("loopEnabled")}).'
+        )
+    elif container and not container.get("ok"):
+        extra = f' Container restore failed: {container.get("message")}'
     return (
         f'Restored snapshot {snap["id"]} into "{track["name"]}" slot {slot} via step grid '
-        f"({len(notes)} notes at {snap['stepSize']} beats/step, loop {loop} beats). "
-        "Note: grid restoration does not preserve the original clip name."
+        f"({len(notes)} notes at {snap['stepSize']} beats/step, loop {loop} beats)."
+        + extra
     )
 
 
