@@ -38,20 +38,24 @@ Basic Pitch 0.4.0 is installed for its bundled ONNX model (`nmp.onnx`) via `onnx
 keeps the resolver on Python 3.12, and `environments` limits the lock to Linux x86_64.
 `requirements.txt` is a freeze snapshot of the working venv.
 
-Environment overrides used by `run.sh`:
+The server is live-project-first and Bitwig-config-driven: on every path-dependent call it reads `GET /v1/project` (name + modified), discovers project/library/sound-content roots from Bitwig's `*.prefs`, and uses `tempfile`/`platformdirs` for scratch/caches. Static env vars are optional overrides only; there is no `*_AUDIO_ROOT` override and no CWD fallback. Relative inputs resolve strictly in order: `recordings/` -> `samples/` -> `samples/drumsmcp/` -> project dir -> discovered library/sound-content roots. Tools return short `fileId` handles (`rec:`/`smp:`/`proj:`/`asset:`) accepted as `file_ref` or `wav_path`.
+
+Optional environment overrides (none are required for normal operation; `run.sh` sets only the bridge URL):
 
 | Variable | Default |
 | --- | --- |
 | `BITWIG_MCP_BASE_URL` / `DRUMSMCP_BASE_URL` | `http://127.0.0.1:8182` (`BITWIG_MCP_BASE_URL` takes precedence) |
-| `DRUMSMCP_AUDIO_ROOT` | `~/Bitwig Studio/Projects/New 1/recordings` |
-| `DRUMSMCP_PROJECTS_ROOT` / `BITWIG_MCP_PROJECTS_ROOT` | optional project search roots for `get_project` path resolution |
-| `DRUMSMCP_DSP_WORK_DIR` | `/tmp/drumsmcp-dsp` |
+| `BITWIG_CONFIG_DIR` | OS-standard Bitwig config dir (discovered from platform defaults) |
+| `BITWIG_PROJECTS_ROOTS` | unset — project roots discovered from Bitwig `*.prefs` |
+| `BITWIG_ASSET_ROOTS` | unset — uses discovered Bitwig library/sound-content roots |
+| `BITWIG_PROJECT_OVERRIDE` | unset (headless project dir or `.bwproject`; never needed in Zed) |
+| `DRUMSMCP_WORK_DIR` / `DRUMSMCP_DSP_WORK_DIR` | platform temp dir + `/drumsmcp-dsp` |
 | `DRUMSMCP_STATE_DIR` | `drum-mcp/state` |
-| `DRUMSMCP_PROJECT_ROOT` | parent of `DRUMSMCP_AUDIO_ROOT` (project folder) |
-| `DRUMSMCP_SAMPLES_DIR` | `<project>/samples/drumsmcp` (persistent rendered WAVs; never `/tmp`) |
+| `DRUMSMCP_SAMPLES_DIR` / `BITWIG_MANAGED_SAMPLES_DIR` | `<current project>/samples/drumsmcp` (persistent rendered WAVs; never temp; platform data fallback when projectBinding != `file`) |
+| `BITWIG_OUTPUT_ROOTS` | unset (optional extra output allowlist) |
 | `DRUMSMCP_DEFAULT_TRACK` | unset (auto-picks the single Drum Machine track) |
 | `DRUMSMCP_STEM_CACHE_KEEP` | `10` stem runs under `WORK_DIR/stems` |
-| `TORCH_HOME` / `HF_HOME` | `~/.cache/drumsmcp/{torch,hf}` |
+| `TORCH_HOME` / `HF_HOME` | `platformdirs` cache dir + `/torch` and `/hf` |
 
 ## Bitwig tools
 
@@ -61,7 +65,8 @@ Environment overrides used by `run.sh`:
 | `bridge_health` | Host/app/API version, importer extension, transport state. |
 | `server_status` | Canonical structured status envelope for `bitwig-mcp-core/v0` (wraps bridge health). |
 | `get_session` | Transport, tracks (Drum Machine flag, mute/solo/volume), scenes, occupied slots. |
-| `get_project` | Current opened project: `name`, `modified`, resolved `.bwproject` `path`, `projectDir`, `recordingsDir`, `samplesDir` (with existence flags). Read-only. |
+| `get_project` | Current opened project: `name`, `modified`, `projectBinding` (`file`/`untitled`/`ambiguous`/`unknown`), resolved `.bwproject` `path`, `projectDir`, `recordingsDir`, `samplesDir`, `managedSamplesDir` (with existence flags). Read-only. |
+| `list_audio_files(scope, pattern?, sort?, limit?, include_metadata?, subdir?, recursive?, extensions?)` | Read-only audio discovery under `project`/`recordings`/`samples`/`assets` (discovered Bitwig library/sound-content roots, plus optional `BITWIG_ASSET_ROOTS`). Returns `fileId` handles (`rec:`/`smp:`/`proj:`/`asset:`) accepted by DSP tools; header-only `soundfile.info` metadata; no full decode. |
 | `list_tracks` | Canonical structured track list (index, name, type, Drum Machine flag, mute/solo/volume). |
 | `list_scenes` | Canonical structured scene list (index, name, occupation summary). |
 | `launch_clip` | Canonical structured Clip Launcher slot launch (`slot`, optional track selector). |
@@ -77,7 +82,7 @@ Environment overrides used by `run.sh`:
 | `import_clip(slot, path, ...)` | Import `.bwmcp`/`.mid`/`.wav` via the bridge (undoable in Bitwig). `overwrite=false` default; snapshot when replacing. |
 | `delete_clip(slot, ...)` | Delete a slot clip (snapshot first for Drum Machine tracks). |
 | `transport(action, tempo?, beats?, enabled?, track_name?, track_index?, slot?)` | `play`, `continue`, `stop`, `togglePlay`, `undo`, `redo`, `setTempo` (20..999), `setPosition` (`beats`), `arrangerRecord` (`enabled`), `returnToArrangement` (optional track; global when omitted), `launchClip` (track + `slot`). Returns action extras + transport state (`positionBeats`, `arrangerRecordEnabled`). |
-| `print_slot_to_arrangement(slot, track_name?, track_index?, start_beats=0, end_beats?, timeout_sec?, poll_interval_sec=0.1, stop_margin_beats=0.03, stop_other_launcher_tracks=false)` | Real-time print of a launcher clip onto its track's Arrangement. Pre-flight refuses other record-armed tracks (`other_tracks_armed`) and other playing/queued Launcher clips (`other_launcher_playing`, or stop them with `stop_other_launcher_tracks=true`). Sequence: stop → setPosition → arrangerRecord(true) → launchClip → play only if needed → tightly poll playhead to `end_beats - stop_margin_beats` (default 0.03 beats; tail polling tightens to ~3–10 ms) → stop → arrangerRecord(false) → returnToArrangement(track); cleanup always runs. Returns `ok`, `stopTargetBeats`, `preflight`, actions, `timedOut`, `lastPositionBeats`, `cleanupErrors`, final transport. Usable via `start_job` for long prints. |
+| `print_slot_to_arrangement(slot, track_name?, track_index?, start_beats=0, end_beats?, timeout_sec?, poll_interval_sec=0.1, stop_margin_beats=0.03, stop_lead_sec=0.2, stop_other_launcher_tracks=false)` | Real-time print of a launcher clip onto its track's Arrangement. Pre-flight refuses other record-armed tracks (`other_tracks_armed`) and other playing/queued Launcher clips (`other_launcher_playing`, or stop them with `stop_other_launcher_tracks=true`). Sequence: stop → setPosition → arrangerRecord(true) → launchClip → play only if needed → tightly poll playhead to the stop target → stop → arrangerRecord(false) → returnToArrangement(track); cleanup always runs. Effective stop margin is `max(stop_margin_beats, stop_lead_sec * tempo / 60)` — `stop_lead_sec` compensates Bitwig control-surface stop latency so a looping clip does not wrap past `end_beats`. Returns `ok`, `stopTargetBeats`, `stopEffectiveMarginBeats`, `preflight`, actions, `timedOut`, `lastPositionBeats`, `cleanupErrors`, final transport. Usable via `start_job` for long prints. |
 | `restore_snapshot(snapshot_id)` | Imported clips are re-imported from `sourceFile`; grid clips are re-written note-for-note at 1/64-beat resolution. |
 | `list_snapshots(track_name?, slot?, limit?)` | List snapshots newest-first. |
 
@@ -116,10 +121,10 @@ Snapshots are skipped for non-drum tracks (audio clips cannot be reconstructed).
 | Tool | Key behavior |
 | --- | --- |
 | `dsp_status` | Paths, disk free, versions, bridge reachability. |
-| `extract_drum_pattern(wav_path, is_full_mix=false, target_bpm?, sensitivity=0.5, include_hits=false, anchor="file_start", start_sec?, end_sec?)` | Multi-band spectral-flux onsets (low/mid/high) + rule-based classification into `kick`, `snare`, `hh_closed`, `hh_open`, `tom`, `cymbal`, `perc`. Optional Demucs isolation for full mixes; stem cache capped at 10 runs. `start_sec`/`end_sec` crop before Demucs/analysis (times relative to slice). `anchor="file_start"` (default, `t=0` of WAV) or `"first_downbeat"` (shifts beat 0 to first downbeat/beat, drops pre-origin hits); pattern stores `anchor`, `beatOriginSec`, `slice`, `sourceTimeSec`. |
-| `push_drum_pattern_to_bitwig(pattern_id, slot, track_name?, pad_map?, quantize_ratio=1.0, step_beats=0.25, length_beats?, name?, overwrite=false, min_confidence=0.0)` | Maps classes to live kit pad names, emits `.bwmcp` notes, imports via `/v1/clip/import`. `quantize_ratio` 1 = hard grid, 0 = raw timing, in-between blends. |
-| `analyze_audio(wav_path, run_stems=false, transcribe_midi=true, precise_beats=false, start_sec?, end_sec?)` | Levels, band profile, key, tempo, optional Demucs stems/energy shares, Basic Pitch transcription (`.mid` + events JSON), heuristic instrument hints, optional beat_this beats. `start_sec`/`end_sec` slice the file before all analysis including Demucs and transcription; response reports `slice` and `analyzedFile`. |
-| `compare_tracks(ref_wav, target_wav)` | Tempo/key comparison, onset-envelope offset, per-band dB differences, masking hotspots. |
+| `extract_drum_pattern(wav_path, is_full_mix=false, target_bpm?, sensitivity=0.5, include_hits=false, anchor="file_start", start_sec?, end_sec?, ghost_conf_max=0.70, ghost_vel_max=0.40)` | Multi-band spectral-flux onsets (low 30–130 Hz / mid / high) + rule-based classification into `kick`, `snare`, `hh_closed`, `hh_open`, `tom`, `cymbal`, `perc`. BPM is fitted from the beat sequence (half-beat insertions/skips handled) instead of a frame-quantized median gap. `kick`/`snare` co-onsets (±20 ms) are arbitrated against absolute 30–100 Hz sub energy relative to the clip's solo-kick p75; snares require 150–300 Hz body, and high-band snare candidates with `confidence < ghost_conf_max` and `velocity < ghost_vel_max` are dropped as hat bleed (`coOnsetKicksDropped`/`ghostSnaresDropped` reported). Optional Demucs isolation for full mixes; stem cache capped at 10 runs. `start_sec`/`end_sec` crop before Demucs/analysis (times relative to slice). `anchor="file_start"` (default, `t=0` of WAV) or `"first_downbeat"` (shifts beat 0 to first downbeat/beat, drops pre-origin hits); pattern stores `anchor`, `beatOriginSec`, `slice`, `sourceTimeSec`. |
+| `push_drum_pattern_to_bitwig(pattern_id, slot, track_name?, pad_map?, quantize_ratio=1.0, step_beats=0.25, length_beats?, name?, overwrite=false, min_confidence=0.0)` | Maps classes to live kit pad names, emits `.bwmcp` notes, imports via `/v1/clip/import`. `quantize_ratio` 1 = hard grid, 0 = raw timing, in-between blends. Reports `patternBpm`, `projectBpm`, `tempoMismatch`, and `tempoWarning` when source BPM differs from live project tempo by >2 BPM. |
+| `analyze_audio(wav_path, run_stems=false, transcribe_midi=true, precise_beats=false, start_sec?, end_sec?)` | Levels, band profile, harmonic/percussive texture, key, tempo, optional Demucs stems/energy shares, Basic Pitch transcription (`.mid` + events JSON), heuristic instrument hints, optional beat_this beats. Percussive audio suppresses key (`key: null`, `rawKey` retained); harmonic-only tempo estimates are marked `advisory`. `start_sec`/`end_sec` slice the file before all analysis including Demucs and transcription; response reports `slice` and `analyzedFile`. |
+| `compare_tracks(ref_wav, target_wav)` | Tempo/key comparison, onset-envelope offset, per-band dB differences, masking hotspots. Includes `harmonicPercussive` per file, `tempo.refConfidence`/`targetConfidence`/`lowConfidence`, `projectBpm`, and key suppression for percussive sources. |
 
 ### Launcher vs Arrangement
 

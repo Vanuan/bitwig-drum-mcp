@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -16,11 +17,23 @@ if str(HERE) not in sys.path:
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 
+from bitwig_core_mcp.paths import PathResolutionError  # noqa: E402
+
 import analysis  # noqa: E402
 import bitwig  # noqa: E402
 import drums  # noqa: E402
 import jobs  # noqa: E402
-from common import AUDIO_ROOT, BRIDGE_BASE, WORK_DIR, BridgeError  # noqa: E402
+from common import (  # noqa: E402
+    BRIDGE_BASE,
+    WORK_DIR,
+    BridgeError,
+    asset_roots,
+    audio_root,
+    audio_root_source,
+    list_audio_files as _list_audio_files,
+    project_samples_dir,
+    samples_dir,
+)
 
 mcp = FastMCP(
     "drum-mcp",
@@ -92,6 +105,7 @@ def capabilities() -> str:
                 "bitwig-mcp-ext-audio-warp/v0",
                 "bitwig-mcp-ext-verification/v0",
             ],
+            capabilities=[*bitwig_core.CAPABILITY_TAGS, "media"],
             conformance="declared",
         )
     )
@@ -134,14 +148,60 @@ def get_session() -> str:
     title="Current project",
     description=(
         "Return the currently opened Bitwig project: name from the host, modified flag, "
-        "resolved .bwproject path, project directory, recordings directory, and samples "
-        "directory. Read-only. Path resolution searches DRUMSMCP_PROJECTS_ROOT / "
-        "BITWIG_MCP_PROJECTS_ROOT, ~/Bitwig Studio/Projects, and the host's recent-project "
-        "list. pathResolved=false means the project file was not found on disk."
+        "projectBinding (file|untitled|ambiguous|unknown), resolved .bwproject path, "
+        "project directory, recordings directory, project samples directory, and managed "
+        "samples directory. Read-only. The live project name is read from GET /v1/project "
+        "on every call; project roots are discovered from Bitwig's own prefs (with optional "
+        "BITWIG_PROJECTS_ROOTS / BITWIG_PROJECT_OVERRIDE overrides). pathResolved=false "
+        "means the project file was not found."
     ),
 )
 def get_project() -> str:
     return _canonical_tool(bitwig.get_project)
+
+
+@mcp.tool(
+    title="List audio files",
+    description=(
+        "Enumerate audio files under scope='project', 'recordings', 'samples', or 'assets' "
+        "(Bitwig-discovered library/sound-content roots, plus optional BITWIG_ASSET_ROOTS). "
+        "Optional glob pattern, subdir (relative), recursive, sort, and limit. Returns short "
+        "fileId handles (rec:/smp:/proj:/asset:) usable as file_ref/wav_path by DSP tools; "
+        "include_metadata reads headers with soundfile.info only. Read-only."
+    ),
+)
+def list_audio_files(
+    scope: Literal["project", "recordings", "samples", "assets"] = "recordings",
+    pattern: str | None = None,
+    sort: Literal["mtime_desc", "mtime", "name", "path", "duration"] = "mtime_desc",
+    limit: int = 50,
+    include_metadata: bool = True,
+    subdir: str | None = None,
+    recursive: bool = True,
+    extensions: list[str] | None = None,
+    name_contains: str | None = None,
+) -> str:
+    try:
+        return _pretty(
+            _list_audio_files(
+                scope=scope,
+                pattern=pattern,
+                sort=sort,
+                limit=limit,
+                include_metadata=include_metadata,
+                subdir=subdir,
+                recursive=recursive,
+                extensions=extensions,
+                name_contains=name_contains,
+            )
+        )
+    except PathResolutionError as e:
+        payload = {"ok": False, "error": e.code, "message": str(e)}
+        if e.details:
+            payload["details"] = e.details
+        raise ToolError(json.dumps(payload, indent=2))
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}")
 
 
 @mcp.tool(
@@ -549,11 +609,13 @@ def transport(
     description=(
         "Real-time print of a Clip Launcher slot onto its track's Arrangement using global Arranger "
         "Record: stop, setPosition(start_beats), arrangerRecord(true), launchClip(track, slot), play, "
-        "wait until the playhead reaches end_beats (default start + clip loop length), then stop, "
-        "arrangerRecord(false), returnToArrangement(track) in a finally block. The result is real "
-        "MIDI/audio recorded on the track timeline and a single Bitwig Undo should revert the pass. "
-        "Note: the slot is focused to read its loop length, and playback runs in real time (use "
-        "start_job for long prints)."
+        "wait until the playhead reaches the stop target (end_beats minus "
+        "max(stop_margin_beats, stop_lead_sec * tempo / 60)), then stop, arrangerRecord(false), "
+        "returnToArrangement(track) in a finally block. stop_lead_sec compensates control-surface "
+        "stop latency to avoid a loop-wrap hit past the bar line. The result is real MIDI/audio "
+        "recorded on the track timeline and a single Bitwig Undo should revert the pass. Note: the "
+        "slot is focused to read its loop length, and playback runs in real time (use start_job for "
+        "long prints)."
     ),
 )
 def print_slot_to_arrangement(
@@ -565,6 +627,7 @@ def print_slot_to_arrangement(
     timeout_sec: float | None = None,
     poll_interval_sec: float = 0.1,
     stop_margin_beats: float = 0.03,
+    stop_lead_sec: float = 0.2,
     stop_other_launcher_tracks: bool = False,
 ) -> str:
     try:
@@ -578,6 +641,7 @@ def print_slot_to_arrangement(
                 timeout_sec=timeout_sec,
                 poll_interval_sec=poll_interval_sec,
                 stop_margin_beats=stop_margin_beats,
+                stop_lead_sec=stop_lead_sec,
                 stop_other_launcher_tracks=stop_other_launcher_tracks,
             )
         )
@@ -652,13 +716,25 @@ def dsp_status() -> str:
             bridge_info = bitwig.bridge_health()
         except Exception as e:
             bridge_info = {"ok": False, "error": str(e)}
-        usage_path = "/tmp" if str(WORK_DIR).startswith("/tmp") else str(WORK_DIR)
+        try:
+            project = bitwig.get_project().get("data")
+        except Exception:
+            project = None
+        root = audio_root()
+        sdir = samples_dir()
+        psdir = project_samples_dir() if project else None
+        usage_path = str(WORK_DIR) if WORK_DIR.exists() else tempfile.gettempdir()
         usage = shutil.disk_usage(usage_path)
         return _pretty(
             {
                 "ok": True,
-                "audioRoot": str(AUDIO_ROOT),
-                "audioRootExists": AUDIO_ROOT.is_dir(),
+                "audioRoot": str(root) if root else None,
+                "audioRootExists": bool(root and root.is_dir()),
+                "audioRootSource": audio_root_source(),
+                "project": project,
+                "samplesDir": str(psdir) if psdir else None,
+                "managedSamplesDir": str(sdir),
+                "assetRoots": [str(p) for p in asset_roots()],
                 "workDir": str(WORK_DIR),
                 "workDirDiskFreeGb": round(usage.free / (1024**3), 2),
                 "stateDir": str(bitwig.STATE_DIR),
@@ -682,11 +758,13 @@ def dsp_status() -> str:
         "tom, cymbal, perc. Handles raw drum loops and (with is_full_mix=true) full mixes via Demucs "
         "drum-stem isolation. Returns a pattern_id plus cached full hit list; pass the pattern_id to "
         "push_drum_pattern_to_bitwig to write it into Bitwig. Use target_bpm to force a tempo grid, "
-        "and sensitivity 0..1 to trade fewer/more onsets."
+        "and sensitivity 0..1 to trade fewer/more onsets. High-band snare candidates below "
+        "ghost_conf_max and ghost_vel_max are dropped as hi-hat bleed; co-onset kick/snare pairs "
+        "are arbitrated with the 30-100 Hz sub band."
     ),
 )
 def extract_drum_pattern(
-    wav_path: str,
+    wav_path: str | None = None,
     is_full_mix: bool = False,
     target_bpm: float | None = None,
     sensitivity: float = 0.5,
@@ -694,10 +772,13 @@ def extract_drum_pattern(
     anchor: Literal["file_start", "first_downbeat"] = "file_start",
     start_sec: float | None = None,
     end_sec: float | None = None,
+    file_ref: str | None = None,
+    ghost_conf_max: float = drums.GHOST_SNARE_CONF_MAX,
+    ghost_vel_max: float = drums.GHOST_SNARE_VEL_MAX,
 ) -> str:
     try:
         result = drums.extract_drum_pattern(
-            wav_path,
+            wav_path=wav_path,
             is_full_mix=is_full_mix,
             target_bpm=target_bpm,
             sensitivity=sensitivity,
@@ -705,6 +786,9 @@ def extract_drum_pattern(
             anchor=anchor,
             start_sec=start_sec,
             end_sec=end_sec,
+            file_ref=file_ref,
+            ghost_conf_max=ghost_conf_max,
+            ghost_vel_max=ghost_vel_max,
         )
         return _pretty(result)
     except Exception as e:
@@ -718,7 +802,9 @@ def extract_drum_pattern(
         "slot as a .bwmcp notes clip, using the live kit's pad names (never hardcoded General MIDI). "
         "quantize_ratio: 1.0 = snap to step_beats grid, 0.0 = keep raw extracted micro-timing, values "
         "between interpolate. Optional pad_map overrides class->pad (e.g. {'snare':'Snare 1'}); "
-        "length_beats trims/fixes the loop length. overwrite defaults to false."
+        "length_beats trims/fixes the loop length. overwrite defaults to false. Reports patternBpm, "
+        "projectBpm, tempoMismatch, and tempoWarning when source BPM differs from the live project "
+        "tempo by more than 2 BPM."
     ),
 )
 def push_drum_pattern_to_bitwig(
@@ -757,28 +843,33 @@ def push_drum_pattern_to_bitwig(
 @mcp.tool(
     title="Analyze audio file",
     description=(
-        "Analyze a WAV: peak/RMS, spectral band profile, key estimate, tempo, optional Demucs stem "
-        "separation (run_stems=true, heavy on CPU), optional Basic Pitch polyphonic transcription "
-        "(transcribe_midi=true, writes a .mid), and heuristic instrument hints. Returns a compact "
-        "summary plus cached artifact paths (full JSON, stem WAVs, MIDI)."
+        "Analyze a WAV: peak/RMS, spectral band profile, harmonic/percussive texture, key estimate, "
+        "tempo, optional Demucs stem separation (run_stems=true, heavy on CPU), optional Basic Pitch "
+        "polyphonic transcription (transcribe_midi=true, writes a .mid), and heuristic instrument "
+        "hints. Percussive audio suppresses key (key=null, rawKey retained); harmonic-only tempo "
+        "estimates are marked advisory. Accepts a path or a file_ref/fileId handle "
+        "(rec:/smp:/proj:/asset:) in wav_path or file_ref. Returns a compact summary plus cached "
+        "artifact paths."
     ),
 )
 def analyze_audio(
-    wav_path: str,
+    wav_path: str | None = None,
     run_stems: bool = False,
     transcribe_midi: bool = True,
     precise_beats: bool = False,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    file_ref: str | None = None,
 ) -> str:
     try:
         result = analysis.analyze_audio(
-            wav_path,
+            wav_path=wav_path,
             run_stems=run_stems,
             transcribe_midi=transcribe_midi,
             precise_beats=precise_beats,
             start_sec=start_sec,
             end_sec=end_sec,
+            file_ref=file_ref,
         )
         return _pretty(result)
     except Exception as e:
@@ -788,14 +879,25 @@ def analyze_audio(
 @mcp.tool(
     title="Compare two audio tracks",
     description=(
-        "Compare a reference WAV and a target WAV: tempo/BPM match, key match, groove/onset offset "
-        "in ms, per-band spectral level differences, and likely masking hotspots. Useful before "
-        "building a matching Drum Machine clip or mixing a new layer."
+        "Compare a reference WAV and a target WAV: tempo/BPM match with confidence/advisory flags, "
+        "key match (suppressed for percussive sources), groove/onset offset in ms, per-band spectral "
+        "level differences, and likely masking hotspots. Useful before building a matching Drum "
+        "Machine clip or mixing a new layer. Accepts paths or file_ref/fileId handles."
     ),
 )
-def compare_tracks(ref_wav: str, target_wav: str) -> str:
+def compare_tracks(
+    ref_wav: str | None = None,
+    target_wav: str | None = None,
+    ref_file_ref: str | None = None,
+    target_file_ref: str | None = None,
+) -> str:
     try:
-        result = analysis.compare_tracks(ref_wav, target_wav)
+        result = analysis.compare_tracks(
+            ref_wav=ref_wav,
+            target_wav=target_wav,
+            ref_file_ref=ref_file_ref,
+            target_file_ref=target_file_ref,
+        )
         return _pretty(result)
     except Exception as e:
         raise ToolError(f"{type(e).__name__}: {e}")

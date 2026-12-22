@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from bitwig_core_mcp.paths import atomic_write_json
+
 from analysis import separate_stems, track_beats
 from common import (
     WORK_DIR,
@@ -14,6 +16,7 @@ from common import (
     clamp,
     ensure_dir,
     make_id,
+    project_tempo,
     read_json,
     resolve_audio_path,
     round2,
@@ -22,6 +25,18 @@ from common import (
     to_db,
     write_json,
 )
+
+
+# Co-onset kick/snare arbitration: a kick that fires within ±20 ms of a snare
+# is only kept when its 30-100 Hz sub energy clears a fraction of the clip's
+# 75th-percentile solo-kick sub energy (real kick underneath vs. snare body
+# tripping the kick detector).
+CO_ONSET_WINDOW_SEC = 0.02
+KICK_SUB_FLOOR_RATIO = 0.5
+# High-band snare candidates that are both low-confidence and low-velocity are
+# hi-hat bleed rather than backbeat snares.
+GHOST_SNARE_CONF_MAX = 0.70
+GHOST_SNARE_VEL_MAX = 0.40
 
 
 def _refine_onset(y, sr: int, t: float) -> float:
@@ -77,6 +92,15 @@ def _hit_features(y, sr: int, t: float, spectral_sec: float) -> dict | None:
     mid = band(400, 2000) / total
     high = band(2000, 6000) / total
     air = band(6000, 16000) / total
+    # Snare body (150-300 Hz) and crack (1.5-6 kHz) are more discriminative than
+    # the broad low-mid/high buckets: closed hats have almost no sub-300 Hz body.
+    body = band(150, 300) / total
+    crack = band(1500, 6000) / total
+    below300 = band(20, 300) / total
+    # Sub-kick fundamental takes the place of the broad 20-150 Hz bucket for
+    # kick detection: snares carry body at 150-250 Hz but no 30-100 Hz punch.
+    sub_power = band(30, 100)
+    sub = sub_power / total
     centroid = float((freqs * spec).sum() / (spec.sum() + 1e-12))
     eps = 1e-12
     flatness = float(np.exp(np.mean(np.log(spec + eps))) / (np.mean(spec) + eps))
@@ -110,6 +134,11 @@ def _hit_features(y, sr: int, t: float, spectral_sec: float) -> dict | None:
         "mid": mid,
         "high": high,
         "air": air,
+        "body": body,
+        "crack": crack,
+        "below300": below300,
+        "sub": sub,
+        "subPower": sub_power,
         "centroid": centroid,
         "flatness": flatness,
         "zcr": zcr,
@@ -133,7 +162,7 @@ def _detect_band_onsets(y, sr: int, sensitivity: float) -> list[tuple[str, float
     delta = clamp(0.14 - 0.10 * sens, 0.03, 0.20)
     min_ratio = clamp(0.28 - 0.16 * sens, 0.08, 0.35)
     wait = max(1, int(0.05 * sr / hop))
-    band_defs = {"low": (30, 180), "mid": (250, 4000), "high": (5000, 16000)}
+    band_defs = {"low": (30, 130), "mid": (250, 4000), "high": (5000, 16000)}
     out: list[tuple[str, float, float]] = []
     for band, (lo, hi) in band_defs.items():
         mask = (freqs >= lo) & (freqs < hi)
@@ -165,35 +194,79 @@ def _detect_band_onsets(y, sr: int, sensitivity: float) -> list[tuple[str, float
 
 def _classify_for_band(band: str, f: dict) -> tuple[str, float] | None:
     low, lowmid, mid, high, air = f["low"], f["lowmid"], f["mid"], f["high"], f["air"]
+    body = float(f.get("body", 0.0) or 0.0)
+    crack = float(f.get("crack", high) or 0.0)
+    below300 = float(f.get("below300", low + lowmid) or 0.0)
+    sub = float(f.get("sub", low) or 0.0)
     hf = high + air
     centroid = f["centroid"]
     decay = f["decaySec"]
 
     if band == "low":
-        if low < 0.12:
+        # A body-heavy snare can trigger the low-band onset but its low-mid body
+        # (150-300 Hz) dominates the kick fundamental; keep it out of kick/tom.
+        body_dominant = (
+            body >= 0.30
+            and lowmid >= 0.45
+            and lowmid > low * 1.35
+            and centroid >= 800.0
+        )
+        if body_dominant:
+            if decay > 0.12 and centroid < 1200.0:
+                return "tom", round2(clamp(0.45 + lowmid * 0.5, 0.3, 0.9))
+            return "snare", round2(
+                clamp(0.45 + lowmid * 0.45 + crack * 0.5 + below300 * 0.15, 0.35, 0.95)
+            )
+        if sub < 0.12:
             return None
         if lowmid > low * 0.85 and centroid > 250.0 and decay > 0.08:
             return "tom", round2(clamp(0.45 + (lowmid - low) * 0.7, 0.3, 0.9))
         return "kick", round2(clamp(0.45 + low * 0.5, 0.3, 0.95))
 
     if band == "mid":
-        if lowmid + mid < 0.08:
+        if lowmid + mid < 0.08 and body < 0.05:
             return None
-        if hf > 0.7 and low < 0.2 and (lowmid + mid) < 0.25:
+        if hf > 0.7 and low < 0.2 and (lowmid + mid) < 0.25 and body < 0.15:
             return None
         if lowmid > 0.45 and centroid < 900.0 and decay > 0.10 and mid < 0.2:
             return "tom", round2(clamp(0.45 + lowmid * 0.5, 0.3, 0.9))
+        if body >= 0.20 and lowmid >= 0.25:
+            return "snare", round2(
+                clamp(0.45 + body * 0.35 + lowmid * 0.25 + crack * 0.30 + hf * 0.10, 0.35, 0.95)
+            )
         if decay < 0.05 and centroid > 3000.0:
             return "perc", round2(clamp(0.45 + (mid + high) * 0.6, 0.3, 0.9))
-        return "snare", round2(clamp(0.45 + (lowmid + mid + high) * 0.5, 0.3, 0.95))
+        # A snare needs meaningful 150-300 Hz body; without it this is more
+        # likely hat/perc leakage than a snare crack.
+        if body >= 0.12:
+            return "snare", round2(clamp(0.45 + (lowmid + mid + high) * 0.5, 0.3, 0.95))
+        return None
 
     if band == "high":
         if hf < 0.15:
             return None
+        # Closed/open hats carry almost nothing below 300 Hz; a high-band hit with
+        # real snare body (150-300 Hz) is a snare/crack, not a hat or generic perc.
+        if body >= 0.20 and below300 >= 0.25 and (lowmid + mid) >= 0.15:
+            if decay > 0.12 and centroid < 1200.0:
+                return "tom", round2(clamp(0.45 + lowmid * 0.5, 0.3, 0.9))
+            return "snare", round2(
+                clamp(
+                    0.45
+                    + body * 0.35
+                    + below300 * 0.30
+                    + crack * 0.20
+                    + hf * 0.15,
+                    0.35,
+                    0.95,
+                )
+            )
         if (lowmid + mid) > 0.2 and air < 0.5:
             if decay < 0.06 and centroid > 3500.0:
                 return "perc", round2(clamp(0.4 + hf * 0.4, 0.25, 0.85))
-            return "snare", round2(clamp(0.4 + (lowmid + mid) * 0.5, 0.25, 0.9))
+            if body >= 0.12 and below300 >= 0.20:
+                return "snare", round2(clamp(0.4 + (lowmid + mid) * 0.5, 0.25, 0.9))
+            return None
         if decay > 0.5:
             return "cymbal", round2(clamp(0.5 + hf * 0.4, 0.35, 0.95))
         if decay > 0.12:
@@ -202,8 +275,48 @@ def _classify_for_band(band: str, f: dict) -> tuple[str, float] | None:
     return None
 
 
+def _arbitrate_co_onsets(hits: list[dict]) -> tuple[list[dict], int]:
+    """Drop duplicate kick labels that only ride a snare transient.
+
+    The low and mid onset detectors can fire on the same body-heavy snare.
+    Keep both labels only when the 30-100 Hz sub energy shows a real kick
+    underneath; otherwise the snare wins.
+    """
+    import numpy as np
+
+    kicks = [h for h in hits if h["class"] == "kick"]
+    snares = [h for h in hits if h["class"] == "snare"]
+    if not kicks or not snares:
+        return hits, 0
+
+    def _sub_power(h: dict) -> float:
+        f = h["f"]
+        if f.get("subPower") is not None:
+            return float(f["subPower"])
+        return float(f.get("sub", f.get("low", 0.0)) or 0.0)
+
+    solo_subs = [
+        _sub_power(k)
+        for k in kicks
+        if not any(abs(k["time"] - s["time"]) <= CO_ONSET_WINDOW_SEC for s in snares)
+    ]
+    kick_floor = (
+        float(np.percentile(solo_subs, 75)) * KICK_SUB_FLOOR_RATIO if solo_subs else 0.25
+    )
+
+    drop = {
+        id(k)
+        for k in kicks
+        if any(abs(k["time"] - s["time"]) <= CO_ONSET_WINDOW_SEC for s in snares)
+        and _sub_power(k) < kick_floor
+    }
+    if not drop:
+        return hits, 0
+    return [h for h in hits if id(h) not in drop], len(drop)
+
+
 def extract_drum_pattern(
-    wav_path: str,
+    wav_path: str | None = None,
     is_full_mix: bool = False,
     target_bpm: float | None = None,
     sensitivity: float = 0.5,
@@ -211,13 +324,19 @@ def extract_drum_pattern(
     anchor: str = "file_start",
     start_sec: float | None = None,
     end_sec: float | None = None,
+    file_ref: str | None = None,
+    ghost_conf_max: float = GHOST_SNARE_CONF_MAX,
+    ghost_vel_max: float = GHOST_SNARE_VEL_MAX,
 ) -> dict:
     import librosa
     import numpy as np
 
     if anchor not in ("file_start", "first_downbeat"):
         raise ValueError("anchor must be 'file_start' or 'first_downbeat'")
-    path = resolve_audio_path(wav_path)
+    ref = file_ref or wav_path
+    if not ref:
+        raise ValueError("Provide wav_path or file_ref")
+    path = resolve_audio_path(ref)
     # Crop [start_sec, end_sec] before Demucs/analysis so long songs can be
     # processed by section; times are reported relative to the slice start.
     effective_path, slice_start, slice_end = slice_audio(path, start_sec, end_sec)
@@ -302,12 +421,14 @@ def extract_drum_pattern(
         else:
             merged.append(h)
     merged.sort(key=lambda h: (h["time"], h["class"]))
+    merged, co_onset_kicks_dropped = _arbitrate_co_onsets(merged)
 
     rms_values = np.array([h["f"]["rms50"] for h in merged], dtype=float)
     v_ref = float(max(np.percentile(rms_values, 90), 1e-9))
 
     hits = []
     pre_origin_dropped = 0
+    ghost_snares_dropped = 0
     for h in merged:
         t = h["time"]
         # Allow a small tolerance (~35 ms) so a hit essentially on the downbeat
@@ -316,11 +437,19 @@ def extract_drum_pattern(
             pre_origin_dropped += 1
             continue
         f = h["f"]
+        velocity = clamp(math.sqrt(float(f["rms50"]) / v_ref), 0.15, 1.0)
+        if (
+            h["class"] == "snare"
+            and h["band"] == "high"
+            and h["conf"] < ghost_conf_max
+            and velocity < ghost_vel_max
+        ):
+            ghost_snares_dropped += 1
+            continue
         t_rel = max(0.0, t - beat_origin_sec)
         beat_pos = t_rel * bpm / 60.0
         step16 = int(round(beat_pos / 0.25))
         grid_offset_beats = beat_pos - step16 * 0.25
-        velocity = clamp(math.sqrt(float(f["rms50"]) / v_ref), 0.15, 1.0)
         duration_beats = clamp(f["decaySec"] * bpm / 60.0, 0.05, 2.0)
         hits.append(
             {
@@ -343,6 +472,10 @@ def extract_drum_pattern(
                     "lowMidFrac": round4(f["lowmid"]),
                     "midFrac": round4(f["mid"]),
                     "highFrac": round4(f["high"] + f["air"]),
+                    "bodyFrac": round4(f["body"]),
+                    "crackFrac": round4(f["crack"]),
+                    "below300Frac": round4(f["below300"]),
+                    "subFrac": round4(f["sub"]),
                     "flatness": round4(f["flatness"]),
                     "zcr": round4(f["zcr"]),
                     "decaySec": round4(f["decaySec"]),
@@ -391,6 +524,8 @@ def extract_drum_pattern(
         "anchor": anchor,
         "beatOriginSec": round4(beat_origin_sec),
         "preOriginHitsDropped": pre_origin_dropped,
+        "coOnsetKicksDropped": co_onset_kicks_dropped,
+        "ghostSnaresDropped": ghost_snares_dropped,
         "beatPeriodSec": round4(beat_period),
         "durationSec": round2(duration),
         "stepBeats": 0.25,
@@ -417,6 +552,8 @@ def extract_drum_pattern(
         "anchor": anchor,
         "beatOriginSec": pattern["beatOriginSec"],
         "preOriginHitsDropped": pre_origin_dropped,
+        "coOnsetKicksDropped": co_onset_kicks_dropped,
+        "ghostSnaresDropped": ghost_snares_dropped,
         "detectedBpm": pattern["detectedBpm"],
         "durationSec": pattern["durationSec"],
         "hitCount": pattern["hitCount"],
@@ -581,14 +718,30 @@ def push_drum_pattern_to_bitwig(
         )
 
     dropped_by_length = 0
+    folded_to_loop_start = 0
     if length_beats is not None:
         loop_beats = float(length_beats)
-        kept = [e for e in events if e["startBeats"] < loop_beats - 1e-9]
-        dropped_by_length = len(events) - len(kept)
-        events = kept
     else:
         max_start = max(e["startBeats"] for e in events)
         loop_beats = max(4.0, math.ceil(max_start / 4.0) * 4.0)
+
+    # A hit quantized onto the loop end is the next loop's beat 0; Bitwig drops
+    # events whose start equals the clip duration, so fold it to beat 0 in both
+    # the explicit-length and auto-length paths.
+    boundary_tol = max(1e-6, float(step_beats) * 0.5)
+    kept = []
+    for e in events:
+        start = float(e["startBeats"])
+        if start < loop_beats - 1e-9:
+            kept.append(e)
+        elif start - loop_beats <= boundary_tol:
+            folded = dict(e)
+            folded["startBeats"] = 0.0
+            kept.append(folded)
+            folded_to_loop_start += 1
+        else:
+            dropped_by_length += 1
+    events = kept
 
     if not events:
         raise ValueError(
@@ -596,6 +749,20 @@ def push_drum_pattern_to_bitwig(
         )
 
     events.sort(key=lambda e: (e["startBeats"], e["key"]))
+    # Collapse events that land on the same key/beat after quantization (or
+    # boundary folding), keeping the strongest hit for each slot.
+    deduped: list[dict] = []
+    for e in events:
+        if (
+            deduped
+            and abs(float(deduped[-1]["startBeats"]) - float(e["startBeats"])) < 1e-9
+            and int(deduped[-1]["key"]) == int(e["key"])
+        ):
+            if float(e["velocity"]) > float(deduped[-1]["velocity"]):
+                deduped[-1] = e
+        else:
+            deduped.append(e)
+    events = deduped
     notes = [
         {
             "key": e["key"],
@@ -646,7 +813,7 @@ def push_drum_pattern_to_bitwig(
         "notes": notes,
     }
     out_path = WORK_DIR / "patterns" / pattern_id / "to_bitwig.bwmcp"
-    write_json(out_path, spec)
+    atomic_write_json(out_path, spec, overwrite=True)
     res = bridge_request(
         "POST",
         "/v1/clip/import",
@@ -661,7 +828,23 @@ def push_drum_pattern_to_bitwig(
     mapping_used = {
         cls: {"key": pad["key"], "name": pad["name"]} for cls, pad in mapping.items()
     }
-    return {
+    pattern_bpm = pattern.get("bpm")
+    try:
+        live_bpm = project_tempo()
+    except Exception:
+        live_bpm = None
+    tempo_mismatch = bool(
+        pattern_bpm is not None
+        and live_bpm is not None
+        and abs(float(pattern_bpm) - float(live_bpm)) > 2.0
+    )
+    tempo_warning = (
+        f"Pattern BPM {round2(float(pattern_bpm))} differs from live project tempo "
+        f"{round2(float(live_bpm))}; the clip will play on the project tempo grid."
+        if tempo_mismatch
+        else None
+    )
+    out = {
         "ok": True,
         "patternId": pattern_id,
         "track": {"index": track["index"], "name": track["name"]},
@@ -672,9 +855,16 @@ def push_drum_pattern_to_bitwig(
         "notesWritten": len(notes),
         "hitsFiltered": len(max_hits) - len(filtered),
         "hitsDroppedByLength": dropped_by_length,
+        "hitsFoldedToLoopStart": folded_to_loop_start,
         "quantizeRatio": q,
+        "patternBpm": round2(float(pattern_bpm)) if pattern_bpm is not None else None,
+        "projectBpm": round2(float(live_bpm)) if live_bpm is not None else None,
+        "tempoMismatch": tempo_mismatch,
         "mappingUsed": mapping_used,
         "mappingNotes": mapping_notes,
         "file": str(out_path),
         "bitwigUndo": "The insertion/replacement is undoable in Bitwig (Ctrl+Z or transport undo).",
     }
+    if tempo_warning:
+        out["tempoWarning"] = tempo_warning
+    return out

@@ -12,6 +12,7 @@ from common import (
     clamp,
     ensure_dir,
     make_id,
+    project_tempo,
     read_json,
     resolve_audio_path,
     round2,
@@ -147,6 +148,98 @@ def estimate_tempo(y, sr: int) -> dict:
     return {"bpm": round2(bpm), "method": "librosa.feature.tempo", "confidence": round2(conf)}
 
 
+def harmonic_percussive_profile(y, sr: int) -> dict:
+    """Estimate whether audio is predominantly percussive or harmonic (first 60 s max)."""
+    import librosa
+    import numpy as np
+
+    if len(y) == 0:
+        return {
+            "percussiveFraction": 0.0,
+            "harmonicFraction": 0.0,
+            "isPercussive": False,
+            "method": "librosa.effects.hpss",
+        }
+    yy = y[: sr * 60] if len(y) > sr * 60 else y
+    yh, yp = librosa.effects.hpss(yy)
+    h = float(np.mean(yh * yh))
+    p = float(np.mean(yp * yp))
+    total = h + p + 1e-12
+    pfrac = p / total
+    return {
+        "percussiveFraction": round4(pfrac),
+        "harmonicFraction": round4(h / total),
+        "isPercussive": bool(pfrac >= 0.65),
+        "method": "librosa.effects.hpss (first 60 s max)",
+    }
+
+
+def guard_key(key: dict, texture: dict) -> dict:
+    """Suppress a misleading key estimate on predominantly percussive audio."""
+    if texture.get("isPercussive") and key.get("key"):
+        return {
+            "key": None,
+            "confidence": 0.0,
+            "isPercussive": True,
+            "suppressed": True,
+            "rawKey": key.get("key"),
+            "rawConfidence": key.get("confidence"),
+            "note": "Key suppressed: audio is predominantly percussive (harmonic/percussive analysis).",
+        }
+    out = dict(key)
+    out["isPercussive"] = bool(texture.get("isPercussive", False))
+    return out
+
+
+def tempo_advisory(tempo: dict, texture: dict) -> dict:
+    """Mark tempo estimates on predominantly harmonic material as advisory."""
+    conf = float(tempo.get("confidence", 0.0) or 0.0)
+    harmonic_only = (
+        float(texture.get("harmonicFraction", 0.0) or 0.0) >= 0.75
+        and float(texture.get("percussiveFraction", 1.0) or 0.0) <= 0.25
+    )
+    out = dict(tempo)
+    out["confidence"] = round2(conf)
+    out["advisory"] = bool(conf < 0.35 or harmonic_only)
+    if out["advisory"]:
+        out["note"] = (
+            "Tempo is advisory: estimated from harmonic/onset envelope on material with "
+            "little percussive content; prefer the live Bitwig project tempo for alignment."
+        )
+    return out
+
+
+def _bpm_from_beats(beats) -> float:
+    """Estimate tempo from beat timestamps without frame-quantization bias.
+
+    beat_this emits beat times on a 20 ms frame grid, so the median single-beat
+    gap snaps to the nearest frame (e.g. 72.0 BPM -> 0.84 s -> 71.43 BPM).
+    Reconstruct nominal beat positions from the intervals (half-beat insertions
+    count as half steps, skipped beats as multiple steps) and fit time against
+    position with least squares so quantization noise cancels across the
+    sequence.
+    """
+    import numpy as np
+
+    b = np.asarray(beats, dtype=float)
+    diffs = np.diff(b)
+    valid = diffs > 0.05
+    if not np.any(valid):
+        return 120.0
+    clean = np.concatenate(([b[0]], b[1:][valid]))
+    diffs = np.diff(clean)
+    if len(diffs) < 4:
+        med = float(np.median(diffs))
+        return 60.0 / med if med > 0 else 120.0
+    med = float(np.median(diffs))
+    # Express intervals as half-beat steps: normal = 2 units, inserted half-beat
+    # = 1 unit, skipped beat = 4+ units.
+    steps = np.maximum(1.0, np.round(2.0 * diffs / med))
+    pos = np.concatenate(([0.0], np.cumsum(steps) * 0.5))
+    period = float(np.polyfit(pos, clean, 1)[0])
+    return 60.0 / period if period > 0 else 120.0
+
+
 def track_beats(y, sr: int, audio_path: Path | None = None, prefer_beat_this: bool = True) -> dict:
     """Return beats/downbeats with beat_this (if possible) and librosa fallback."""
     import librosa
@@ -177,12 +270,10 @@ def track_beats(y, sr: int, audio_path: Path | None = None, prefer_beat_this: bo
         downbeats = np.array([], dtype=float)
         method = "librosa"
 
-    diffs = np.diff(beats)
-    diffs = diffs[diffs > 0.05]
-    bpm = 60.0 / float(np.median(diffs)) if len(diffs) else 120.0
+    bpm = _bpm_from_beats(beats)
     return {
         "method": method,
-        "bpm": round2(bpm),
+        "bpm": round(float(bpm), 1),
         "beats": [round4(x) for x in beats],
         "downbeats": [round4(x) for x in (downbeats if downbeats is not None else [])],
     }
@@ -383,22 +474,27 @@ def instrument_hints(
 
 
 def analyze_audio(
-    wav_path: str,
+    wav_path: str | None = None,
     run_stems: bool = False,
     transcribe_midi: bool = True,
     precise_beats: bool = False,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    file_ref: str | None = None,
 ) -> dict:
     import librosa
 
-    path = resolve_audio_path(wav_path)
+    ref = file_ref or wav_path
+    if not ref:
+        raise ValueError("Provide wav_path or file_ref")
+    path = resolve_audio_path(ref)
     effective_path, slice_start, slice_end = slice_audio(path, start_sec, end_sec)
     y, sr = librosa.load(str(effective_path), sr=22050, mono=True)
     info = basic_info(effective_path)
     spectral = spectral_profile(y, sr)
-    key = estimate_key(y, sr)
-    tempo = estimate_tempo(y, sr)
+    texture = harmonic_percussive_profile(y, sr)
+    key = guard_key(estimate_key(y, sr), texture)
+    tempo = tempo_advisory(estimate_tempo(y, sr), texture)
     beats = (
         track_beats(y, sr, effective_path, prefer_beat_this=precise_beats)
         if precise_beats
@@ -429,6 +525,7 @@ def analyze_audio(
         "slice": slice_info,
         "basic": info,
         "spectral": spectral,
+        "harmonicPercussive": texture,
         "key": key,
         "tempo": tempo,
         "beats": {
@@ -455,6 +552,7 @@ def analyze_audio(
         "slice": slice_info,
         "cachedArtifact": str(out_path),
         "basic": info,
+        "harmonicPercussive": texture,
         "key": key,
         "tempo": tempo,
         "beats": result["beats"],
@@ -528,21 +626,36 @@ def _xcorr_offset_ms(env_a, env_b, hop: int, sr: int, max_lag_sec: float = 2.0) 
     }
 
 
-def compare_tracks(ref_wav: str, target_wav: str) -> dict:
+def compare_tracks(
+    ref_wav: str | None = None,
+    target_wav: str | None = None,
+    ref_file_ref: str | None = None,
+    target_file_ref: str | None = None,
+) -> dict:
     import librosa
     import numpy as np
 
-    ref_path = resolve_audio_path(ref_wav)
-    target_path = resolve_audio_path(target_wav)
+    ref = ref_file_ref or ref_wav
+    target = target_file_ref or target_wav
+    if not ref or not target:
+        raise ValueError("Provide ref_wav/target_wav or ref_file_ref/target_file_ref")
+    ref_path = resolve_audio_path(ref)
+    target_path = resolve_audio_path(target)
     ry, sr = librosa.load(str(ref_path), sr=22050, mono=True)
     ty, _ = librosa.load(str(target_path), sr=sr, mono=True)
 
     ref_spec = spectral_profile(ry, sr)
     tgt_spec = spectral_profile(ty, sr)
-    ref_key = estimate_key(ry, sr)
-    tgt_key = estimate_key(ty, sr)
-    ref_tempo = estimate_tempo(ry, sr)
-    tgt_tempo = estimate_tempo(ty, sr)
+    ref_tex = harmonic_percussive_profile(ry, sr)
+    tgt_tex = harmonic_percussive_profile(ty, sr)
+    ref_key = guard_key(estimate_key(ry, sr), ref_tex)
+    tgt_key = guard_key(estimate_key(ty, sr), tgt_tex)
+    ref_tempo = tempo_advisory(estimate_tempo(ry, sr), ref_tex)
+    tgt_tempo = tempo_advisory(estimate_tempo(ty, sr), tgt_tex)
+    try:
+        live_bpm = project_tempo()
+    except Exception:
+        live_bpm = None
 
     _, _, ref_env, hop = _onset_env(ref_path, sr)
     _, _, tgt_env, _ = _onset_env(target_path, sr)
@@ -567,22 +680,57 @@ def compare_tracks(ref_wav: str, target_wav: str) -> dict:
     tempo_diff = round2(bpm_tgt - bpm_ref)
     tempo_ratio = round4(bpm_tgt / bpm_ref) if bpm_ref else None
 
-    same_key = ref_key.get("key") == tgt_key.get("key")
+    same_key = bool(
+        ref_key.get("key")
+        and tgt_key.get("key")
+        and ref_key.get("key") == tgt_key.get("key")
+    )
+    if ref_key.get("suppressed") or tgt_key.get("suppressed"):
+        key_note = "Key comparison skipped: at least one source is predominantly percussive."
+    elif not same_key:
+        key_note = "Keys differ; check transposition or arrangement clash."
+    else:
+        key_note = "Same estimated key."
+    low_tempo_confidence = bool(
+        ref_tempo.get("advisory") or tgt_tempo.get("advisory")
+    )
+    tempo_note = (
+        "Tempo estimates are advisory for harmonic/no-percussion material; prefer live project BPM for alignment."
+        if low_tempo_confidence
+        else None
+    )
     report = {
-        "ref": {"file": str(ref_path), "durationSec": round2(len(ry) / sr), "key": ref_key, "tempo": ref_tempo},
-        "target": {"file": str(target_path), "durationSec": round2(len(ty) / sr), "key": tgt_key, "tempo": tgt_tempo},
+        "ref": {
+            "file": str(ref_path),
+            "durationSec": round2(len(ry) / sr),
+            "harmonicPercussive": ref_tex,
+            "key": ref_key,
+            "tempo": ref_tempo,
+        },
+        "target": {
+            "file": str(target_path),
+            "durationSec": round2(len(ty) / sr),
+            "harmonicPercussive": tgt_tex,
+            "key": tgt_key,
+            "tempo": tgt_tempo,
+        },
         "tempo": {
             "refBpm": bpm_ref,
             "targetBpm": bpm_tgt,
             "differenceBpm": tempo_diff,
             "ratio": tempo_ratio,
             "matched": bool(tempo_ratio and 0.98 <= tempo_ratio <= 1.02),
+            "refConfidence": ref_tempo.get("confidence"),
+            "targetConfidence": tgt_tempo.get("confidence"),
+            "lowConfidence": low_tempo_confidence,
+            "projectBpm": live_bpm,
+            "note": tempo_note,
         },
         "key": {
             "ref": ref_key.get("key"),
             "target": tgt_key.get("key"),
             "same": same_key,
-            "notes": "Keys differ; check transposition or arrangement clash." if not same_key else "Same estimated key.",
+            "notes": key_note,
         },
         "grooveOffset": {
             "targetRelativeToRefMs": offset["offsetMs"],

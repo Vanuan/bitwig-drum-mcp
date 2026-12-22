@@ -18,8 +18,9 @@ from pathlib import Path
 
 from bitwig_core_mcp import core as bitwig_core
 from bitwig_core_mcp.bridge import BridgeError, bridge_health as _core_bridge_health, bridge_request
+from bitwig_core_mcp.paths import atomic_write_json
 
-from common import AUDIO_ROOT
+from common import resolve_audio_path
 
 DEFAULT_TRACK = os.environ.get("DRUMSMCP_DEFAULT_TRACK")
 STATE_DIR = Path(
@@ -886,11 +887,7 @@ def _unique_clip_name(base: str, existing_name: str | None) -> str:
 
 
 def _safe_abs_file(path: str) -> str:
-    p = Path(os.path.expanduser(path))
-    if not p.is_absolute():
-        candidate = AUDIO_ROOT / p
-        p = candidate if candidate.is_file() else (Path.cwd() / p)
-    return str(p.resolve())
+    return str(resolve_audio_path(path))
 
 
 def import_clip(
@@ -1030,18 +1027,25 @@ def print_slot_to_arrangement(
     timeout_sec: float | None = None,
     poll_interval_sec: float = 0.1,
     stop_margin_beats: float = 0.03,
+    stop_lead_sec: float = 0.2,
     stop_other_launcher_tracks: bool = False,
 ) -> dict:
     """Real-time print of a launcher clip onto its track's Arrangement via global
     arranger record: preflight -> stop -> setPosition -> arrangerRecord(true) ->
-    launchClip -> play if needed -> poll tightly to end_beats - stop_margin_beats ->
-    stop -> arrangerRecord(false) -> returnToArrangement(track). Cleanup always runs."""
+    launchClip -> play if needed -> poll tightly to end_beats - effective margin ->
+    stop -> arrangerRecord(false) -> returnToArrangement(track). Cleanup always runs.
+
+    The effective stop margin is max(stop_margin_beats, stop_lead_sec * tempo / 60):
+    stop_lead_sec compensates for Bitwig control-surface/HTTP stop latency so a
+    looping clip does not wrap one extra hit past the bar line."""
     if not math.isfinite(float(start_beats)) or float(start_beats) < 0:
         raise BridgeError("start_beats must be >= 0", 400, "bad_request")
     if slot is None or int(slot) < 0:
         raise BridgeError("slot >= 0 is required", 400, "bad_request")
     if not math.isfinite(float(stop_margin_beats)) or float(stop_margin_beats) < 0:
         raise BridgeError("stop_margin_beats must be >= 0", 400, "bad_request")
+    if not math.isfinite(float(stop_lead_sec)) or float(stop_lead_sec) < 0:
+        raise BridgeError("stop_lead_sec must be >= 0", 400, "bad_request")
     track, session = resolve_track(track_name, track_index)
     session, stopped_other_tracks = _print_preflight(
         session, track["index"], bool(stop_other_launcher_tracks)
@@ -1056,14 +1060,17 @@ def print_slot_to_arrangement(
     end = float(end_beats) if end_beats is not None else start + loop_len
     if not (end > start):
         raise BridgeError("end_beats must be greater than start_beats", 400, "bad_request")
-    stop_at = end - float(stop_margin_beats)
+    tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
+    lead_beats = float(stop_lead_sec) * tempo / 60.0
+    effective_margin = max(float(stop_margin_beats), lead_beats)
+    stop_at = end - effective_margin
     if stop_at <= start:
         raise BridgeError(
-            f"stop_margin_beats ({stop_margin_beats}) leaves no capture range in ({start}, {end})",
+            f"stop margin ({effective_margin:.4f} beats: max(stop_margin_beats={stop_margin_beats}, "
+            f"stop_lead_sec={stop_lead_sec} at {tempo:.2f} BPM)) leaves no capture range in ({start}, {end})",
             400,
             "bad_request",
         )
-    tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
     duration_sec = (end - start) * 60.0 / tempo
     if timeout_sec is None:
         timeout_sec = max(10.0, duration_sec * 1.5 + 5.0)
@@ -1132,6 +1139,9 @@ def print_slot_to_arrangement(
         "startBeats": start,
         "endBeats": end,
         "stopMarginBeats": float(stop_margin_beats),
+        "stopLeadSec": float(stop_lead_sec),
+        "stopLeadBeats": round(lead_beats, 4),
+        "stopEffectiveMarginBeats": round(effective_margin, 4),
         "stopTargetBeats": round(stop_at, 4),
         "durationBeats": round(end - start, 4),
         "tempo": tempo,
@@ -1340,7 +1350,7 @@ def write_drum_pattern(
     _ensure_dirs()
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-") + f"{int(time.time() * 1000) % 1000:03d}Z"
     out_path = GENERATED_DIR / f"{stamp}-{_slug(clip_name)}-{random.randrange(36**4):04x}.bwmcp"
-    out_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    atomic_write_json(out_path, spec, overwrite=True)
     res = bridge_request(
         "POST",
         "/v1/clip/import",

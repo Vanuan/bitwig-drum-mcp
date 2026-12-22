@@ -40,6 +40,6 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [tool.uv.sources]
-bitwig-core-mcp = { path = "../bitwig-core-mcp" }
+bitwig-core-mcp = { path = "../bitwig-core-mcp", editable = true }
 torch = [{ index = "pytorch-cpu" }]
 torchaudio = [{ index = "pytorch-cpu" }]

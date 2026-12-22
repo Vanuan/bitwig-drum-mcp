@@ -4,23 +4,35 @@ Generates synthetic /tmp WAVs (drum groove + a guide vocal take used as a compar
 target), then exercises both the Bitwig bridge tools and the DSP tools over MCP stdio.
 
 Bitwig tests use slot 7 on the default drum track and clean up after themselves.
-They expect slot 7 to be empty at the start. Set SMOKE_BITWIG=1 to also exercise
-push_drum_pattern_to_bitwig (writes and deletes slot 7).
+They expect slot 7 to be empty at the start; the read_clip test self-seeds and
+cleans up its own scratch notes clip (default slot 3). Set SMOKE_BITWIG=1 to also
+exercise push_drum_pattern_to_bitwig (writes and deletes slot 7).
 """
 
 import asyncio
+import atexit
 import json
 import os
+import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SERVER_DIR = HERE.parent
 TRACK = os.environ.get("TRACK_NAME", "Acoustic Drums Kit 3 Clean")
 SLOT = int(os.environ.get("SLOT", "7"))
+EXISTING_SLOT = int(os.environ.get("EXISTING_SLOT", "3"))
+SMOKE_BASE = Path.home() / ".cache" / "drumsmcp" / "smoke"
+SMOKE_BASE.mkdir(parents=True, exist_ok=True)
+RUN_DIR = Path(tempfile.mkdtemp(prefix="drum-mcp-smoke-", dir=str(SMOKE_BASE)))
+WORK_ROOT = RUN_DIR / "work"
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+atexit.register(shutil.rmtree, str(RUN_DIR), ignore_errors=True)
 
 
-def make_fixtures():
+def make_fixtures(base: Path = RUN_DIR):
     import numpy as np
     import soundfile as sf
     from scipy.signal import butter, sosfilt
@@ -65,9 +77,9 @@ def make_fixtures():
             add(snare(), b * beat)
         for half in range(2):
             add(hat(open_=(b == 3 and half == 1)), b * beat + half * beat / 2)
-    drums = "/tmp/drumsmcp-smoke-drums.wav"
+    drums = str(base / "drumsmcp-smoke-drums.wav")
     sf.write(drums, y, sr)
-    drums_lead = "/tmp/drumsmcp-smoke-drums-lead.wav"
+    drums_lead = str(base / "drumsmcp-smoke-drums-lead.wav")
     sf.write(drums_lead, np.concatenate([np.zeros(int(0.5 * sr), dtype=np.float32), y]), sr)
 
     vsr = 22050
@@ -95,7 +107,7 @@ def make_fixtures():
                 out[st : st + len(sig)] += 0.35 * sig
         return out
 
-    guide = "/tmp/drumsmcp-smoke-guide.wav"
+    guide = str(base / "drumsmcp-smoke-guide.wav")
     sf.write(guide, make_vocal([0, 0, 0, 0, 0]), vsr)
     return drums, drums_lead, guide
 
@@ -105,10 +117,16 @@ async def run():
     from mcp.client.stdio import stdio_client
 
     drums, drums_lead, guide = make_fixtures()
+    env = {**os.environ}
+    for key in ("DRUMSMCP_AUDIO_ROOT", "VOICE_MCP_AUDIO_ROOT", "BITWIG_MCP_AUDIO_ROOT"):
+        env.pop(key, None)
+    env["DRUMSMCP_WORK_DIR"] = str(WORK_ROOT)
+    env["DRUMSMCP_DSP_WORK_DIR"] = str(WORK_ROOT)
+    env["BITWIG_ASSET_ROOTS"] = str(RUN_DIR)
     params = StdioServerParameters(
         command=str(SERVER_DIR / "run.sh"),
         args=[],
-        env={**os.environ},
+        env=env,
     )
     failures = []
 
@@ -131,6 +149,7 @@ async def run():
                     "server_status",
                     "get_session",
                     "get_project",
+                    "list_audio_files",
                     "list_tracks",
                     "list_scenes",
                     "launch_clip",
@@ -165,6 +184,14 @@ async def run():
                 txt = res.content[0].text if res.content else ""
                 return res, txt
 
+            async def call_until(name, args, predicate, timeout=0.5, interval=0.05):
+                deadline = time.monotonic() + timeout
+                res, txt = await call(name, args)
+                while not ((not res.isError) and predicate(txt)) and time.monotonic() < deadline:
+                    await asyncio.sleep(interval)
+                    res, txt = await call(name, args)
+                return res, txt
+
             # ---------------- DSP tools ----------------
             res, txt = await call("capabilities", {})
             data = json.loads(txt) if txt.startswith("{") else {}
@@ -178,18 +205,72 @@ async def run():
                 and "transport" in cap.get("capabilities", [])
                 and "scenes" in cap.get("capabilities", [])
                 and "clip-notes" in cap.get("capabilities", [])
-                and "devices" in cap.get("capabilities", []),
+                and "devices" in cap.get("capabilities", [])
+                and "media" in cap.get("capabilities", []),
                 txt[:400],
             )
 
             # ---------------- DSP tools ----------------
             res, txt = await call("dsp_status", {})
             data = json.loads(txt) if txt.startswith("{") else {}
-            check(
-                "dsp_status",
+            dsp_ok = (
                 (not res.isError)
                 and bool(data.get("ok"))
-                and data.get("versions", {}).get("torchCuda") is False,
+                and data.get("versions", {}).get("torchCuda") is False
+                and data.get("audioRootSource") in ("project", "env", "unresolved")
+            )
+            if data.get("audioRootSource") == "project":
+                proj = data.get("project") or {}
+                dsp_ok = (
+                    dsp_ok
+                    and data.get("audioRoot") == proj.get("recordingsDir")
+                    and bool(data.get("audioRootExists"))
+                    and bool(data.get("managedSamplesDir"))
+                )
+            check("dsp_status", dsp_ok, txt[:500])
+
+            res, txt = await call(
+                "list_audio_files",
+                {
+                    "scope": "assets",
+                    "pattern": "*drumsmcp-smoke*",
+                    "sort": "name",
+                    "include_metadata": True,
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            files = data.get("files") or []
+            check(
+                "list_audio_files assets",
+                (not res.isError)
+                and data.get("ok") is True
+                and data.get("count") == 3
+                and all(
+                    (f.get("metadata") or {}).get("durationSec", 0) > 0
+                    and f.get("path", "").startswith(str(RUN_DIR))
+                    and f.get("fileId", "").startswith("asset:")
+                    for f in files
+                ),
+                txt[:500],
+            )
+            smoke_drums = next(
+                (f for f in files if f.get("name") == "drumsmcp-smoke-drums.wav"),
+                None,
+            )
+            res, txt = await call(
+                "analyze_audio",
+                {
+                    "file_ref": smoke_drums.get("fileId") if smoke_drums else None,
+                    "run_stems": False,
+                    "transcribe_midi": False,
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "file_ref handle resolves",
+                (not res.isError)
+                and isinstance(data.get("file"), str)
+                and data.get("file", "").startswith(str(RUN_DIR)),
                 txt[:400],
             )
 
@@ -212,7 +293,11 @@ async def run():
             data = json.loads(txt) if txt.startswith("{") else {}
             check(
                 "compare_tracks",
-                (not res.isError) and "tempo" in data and "spectral" in data,
+                (not res.isError)
+                and "tempo" in data
+                and "spectral" in data
+                and "refConfidence" in data.get("tempo", {})
+                and "harmonicPercussive" in data.get("ref", {}),
                 txt[:400],
             )
 
@@ -422,17 +507,40 @@ async def run():
             await call("transport", {"action": "stop"})
             await call("transport", {"action": "setPosition", "beats": orig_position})
 
-            res, txt = await call("read_clip", {"track_name": TRACK, "slot": 3})
+            res, txt = await call("read_clip", {"track_name": TRACK, "slot": EXISTING_SLOT})
             data = json.loads(txt) if txt.startswith("{") else {}
             rd = data.get("data", {}) if isinstance(data, dict) else {}
-            check(
-                "read_clip",
-                (not res.isError)
-                and rd.get("occupied") is True
-                and rd.get("contentType") == "notes"
-                and len(rd.get("notes") or []) > 0,
-                txt[:400],
-            )
+            seed_created = False
+            if not rd.get("occupied"):
+                seed_res, seed_txt = await call(
+                    "write_clip",
+                    {
+                        "track_name": TRACK,
+                        "slot": EXISTING_SLOT,
+                        "notes": [
+                            {"pitch": 36, "startBeats": 0.0, "durationBeats": 0.25, "velocity": 100},
+                            {"pitch": 38, "startBeats": 1.0, "durationBeats": 0.25, "velocity": 90},
+                        ],
+                    },
+                )
+                seed_created = not seed_res.isError
+                if not seed_created:
+                    check("seed scratch notes clip", False, seed_txt[:300])
+            try:
+                res, txt = await call("read_clip", {"track_name": TRACK, "slot": EXISTING_SLOT})
+                data = json.loads(txt) if txt.startswith("{") else {}
+                rd = data.get("data", {}) if isinstance(data, dict) else {}
+                check(
+                    "read_clip",
+                    (not res.isError)
+                    and rd.get("occupied") is True
+                    and rd.get("contentType") == "notes"
+                    and len(rd.get("notes") or []) > 0,
+                    txt[:400],
+                )
+            finally:
+                if seed_created:
+                    await call("delete_clip", {"track_name": TRACK, "slot": EXISTING_SLOT})
             res, txt = await call("write_clip", {"track_name": TRACK, "slot": 7, "notes": []})
             check(
                 "write_clip validates empty notes",
@@ -608,9 +716,10 @@ async def run():
             res, txt = await call("transport", {"action": "undo"})
             check("transport undo", not res.isError, txt)
 
-            res, txt = await call(
+            res, txt = await call_until(
                 "read_drum_pattern",
                 {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+                lambda t: "Notes: 14" in t,
             )
             check("undo restored grid clip", (not res.isError) and "Notes: 14" in txt, txt)
 
@@ -629,9 +738,10 @@ async def run():
                     (not res.isError) and "Restored snapshot" in txt,
                     txt,
                 )
-                res, txt = await call(
+                res, txt = await call_until(
                     "read_drum_pattern",
                     {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+                    lambda t: "Notes: 14" in t and "Kick" in t,
                 )
                 check(
                     "restored pattern matches",
