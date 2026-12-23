@@ -678,15 +678,15 @@ def transport(
 @mcp.tool(
     title="Print launcher clip to Arrangement",
     description=(
-        "Real-time print of a Clip Launcher slot onto its track's Arrangement using global Arranger "
-        "Record: stop, setPosition(start_beats), arrangerRecord(true), launchClip(track, slot), play, "
-        "wait until the playhead reaches the stop target (end_beats minus "
-        "max(stop_margin_beats, stop_lead_sec * tempo / 60)), then stop, arrangerRecord(false), "
-        "returnToArrangement(track) in a finally block. stop_lead_sec compensates control-surface "
-        "stop latency to avoid a loop-wrap hit past the bar line. The result is real MIDI/audio "
-        "recorded on the track timeline and a single Bitwig Undo should revert the pass. Note: the "
-        "slot is focused to read its loop length, and playback runs in real time (use start_job for "
-        "long prints)."
+        "Print a Clip Launcher slot onto its track's Arrangement. mode='auto' (default) tries "
+        "offline notes-clip printing first (Bitwig 5.2 SHA-gated document API, no transport playback, "
+        "single Undo step) and falls back to realtime only for audio clips or unavailable reflection. "
+        "mode='offline' requires a notes clip and supports replace_overlapping=true to clear Arrangement "
+        "clips overlapping the target range. mode='realtime' uses global Arranger Record: stop, "
+        "setPosition(start_beats), arrangerRecord(true), launchClip(track, slot), play, wait until the "
+        "playhead reaches end_beats minus max(stop_margin_beats, stop_lead_sec * tempo / 60), then stop, "
+        "arrangerRecord(false), returnToArrangement(track) in a finally block. Realtime playback takes "
+        "the full song length (use start_job for long prints); a single Bitwig Undo reverts the pass."
     ),
 )
 def print_slot_to_arrangement(
@@ -700,6 +700,9 @@ def print_slot_to_arrangement(
     stop_margin_beats: float = 0.03,
     stop_lead_sec: float = 0.2,
     stop_other_launcher_tracks: bool = False,
+    mode: Literal["auto", "offline", "realtime"] = "auto",
+    replace_overlapping: bool = False,
+    name: str | None = None,
 ) -> str:
     try:
         return _pretty(
@@ -714,6 +717,9 @@ def print_slot_to_arrangement(
                 stop_margin_beats=stop_margin_beats,
                 stop_lead_sec=stop_lead_sec,
                 stop_other_launcher_tracks=stop_other_launcher_tracks,
+                mode=mode,
+                replace_overlapping=replace_overlapping,
+                name=name,
             )
         )
     except Exception as e:
@@ -872,7 +878,8 @@ def extract_drum_pattern(
         "Write a previously extracted pattern (pattern_id) into a Bitwig Drum Machine Clip Launcher "
         "slot as a .bwmcp notes clip, using the live kit's pad names (never hardcoded General MIDI). "
         "quantize_ratio: 1.0 = snap to step_beats grid, 0.0 = keep raw extracted micro-timing, values "
-        "between interpolate. Optional pad_map overrides class->pad (e.g. {'snare':'Snare 1'}); "
+        "between interpolate. time_offset_sec shifts every note (e.g. -0.02 when pad samples are sliced "
+        "with 20 ms pre-roll). Optional pad_map overrides class->pad (e.g. {'snare':'Snare 1'}); "
         "length_beats trims/fixes the loop length. overwrite defaults to false. Reports patternBpm, "
         "projectBpm, tempoMismatch, and tempoWarning when source BPM differs from the live project "
         "tempo by more than 2 BPM."
@@ -890,6 +897,8 @@ def push_drum_pattern_to_bitwig(
     name: str | None = None,
     overwrite: bool = False,
     min_confidence: float = 0.0,
+    time_offset_sec: float = 0.0,
+    velocity_exponent: float = 1.0,
 ) -> str:
     try:
         result = drums.push_drum_pattern_to_bitwig(
@@ -904,6 +913,8 @@ def push_drum_pattern_to_bitwig(
             name=name,
             overwrite=overwrite,
             min_confidence=min_confidence,
+            time_offset_sec=time_offset_sec,
+            velocity_exponent=velocity_exponent,
         )
         return _pretty(result)
     except Exception as e:
@@ -975,6 +986,41 @@ def compare_tracks(
 
 
 @mcp.tool(
+    title="Aligned exact-match score for two audio tracks",
+    description=(
+        "Aligned A/B scorer for matching generated audio to a source recording. Aligns target to ref "
+        "by sub-frame onset-envelope cross-correlation, then reports absolute level delta (RMS/peak), "
+        "6-band spectral deltas, log-mel spectral distance (relative and level-matched), RMS-envelope "
+        "correlation, onset precision/recall/F1 with missed/extra onset times, harmonic/percussive "
+        "fractions, and a scalar loss (lower is better) with component breakdown. Use as the objective "
+        "for iterative render -> compare -> parameter tuning loops. Accepts paths or file_ref handles."
+    ),
+)
+def match_audio(
+    ref_wav: str | None = None,
+    target_wav: str | None = None,
+    ref_file_ref: str | None = None,
+    target_file_ref: str | None = None,
+    onset_tolerance_ms: float = 50.0,
+    max_lag_ms: float = 1000.0,
+    max_report_onsets: int = 30,
+) -> str:
+    try:
+        result = analysis.match_audio(
+            ref_wav=ref_wav,
+            target_wav=target_wav,
+            ref_file_ref=ref_file_ref,
+            target_file_ref=target_file_ref,
+            onset_tolerance_ms=onset_tolerance_ms,
+            max_lag_ms=max_lag_ms,
+            max_report_onsets=max_report_onsets,
+        )
+        return _pretty(result)
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}")
+
+
+@mcp.tool(
     title="Search similar samples by fingerprint",
     description=(
         "Fingerprint-based sample search over installed Bitwig factory samples and/or project/sample "
@@ -1033,6 +1079,8 @@ def _run_operation(operation: str, parameters: dict):
         return analysis.analyze_audio(**parameters)
     if op == "compare_tracks":
         return analysis.compare_tracks(**parameters)
+    if op == "match_audio":
+        return analysis.match_audio(**parameters)
     if op == "search_samples":
         return samples.search_samples(**parameters)
     if op == "print_slot_to_arrangement":
@@ -1045,7 +1093,7 @@ def _run_operation(operation: str, parameters: dict):
     description=(
         "Run a heavy DSP operation in a background thread and return a job_id immediately. Use for "
         "extract_drum_pattern (cold full-mix Demucs ~30 s for 30 s audio), analyze_audio "
-        "(run_stems=true), compare_tracks, search_samples (cold sample-library fingerprint scan), "
+        "(run_stems=true), compare_tracks, match_audio, search_samples (cold sample-library fingerprint scan), "
         "push_drum_pattern_to_bitwig, or print_slot_to_arrangement. Poll get_job_status until completed/error. "
         "parameters is a JSON object matching that tool's arguments."
     ),
@@ -1056,6 +1104,7 @@ def start_job(
         "push_drum_pattern_to_bitwig",
         "analyze_audio",
         "compare_tracks",
+        "match_audio",
         "search_samples",
         "print_slot_to_arrangement",
     ],

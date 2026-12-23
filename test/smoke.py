@@ -194,6 +194,7 @@ async def run():
                     "push_drum_pattern_to_bitwig",
                     "analyze_audio",
                     "compare_tracks",
+                    "match_audio",
                     "start_job",
                     "get_job_status",
                 ]
@@ -319,6 +320,19 @@ async def run():
                 and "spectral" in data
                 and "refConfidence" in data.get("tempo", {})
                 and "harmonicPercussive" in data.get("ref", {}),
+                txt[:400],
+            )
+
+            res, txt = await call("match_audio", {"ref_wav": drums, "target_wav": guide})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "match_audio",
+                (not res.isError)
+                and isinstance(data.get("loss"), (int, float))
+                and isinstance(data.get("alignment"), dict)
+                and isinstance(data.get("onsets"), dict)
+                and "f1" in data.get("onsets", {})
+                and isinstance(data.get("lossComponents"), dict),
                 txt[:400],
             )
 

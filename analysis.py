@@ -746,3 +746,286 @@ def compare_tracks(
         },
     }
     return report
+
+
+def _fine_xcorr_offset_ms(env_a, env_b, hop: int, sr: int, max_lag_sec: float = 1.0) -> dict:
+    """Sub-frame onset-envelope cross-correlation offset (positive = b late)."""
+    import numpy as np
+    from scipy.signal import correlate, correlation_lags
+
+    a = env_a.astype(np.float64) - float(np.mean(env_a))
+    b = env_b.astype(np.float64) - float(np.mean(env_b))
+    if float(np.linalg.norm(a)) <= 1e-9 or float(np.linalg.norm(b)) <= 1e-9:
+        return {"offsetMs": 0.0, "correlation": 0.0, "searchMs": max_lag_sec * 1000.0}
+    corr = correlate(b, a, mode="full", method="fft")
+    lags = correlation_lags(len(b), len(a), mode="full")
+    max_lag = int(max_lag_sec * sr / hop)
+    mask = np.abs(lags) <= max_lag
+    corr_m = corr[mask]
+    lags_m = lags[mask]
+    idx = int(np.argmax(corr_m))
+    lag_frames = float(lags_m[idx])
+    if 0 < idx < len(corr_m) - 1:
+        y0, y1, y2 = (float(corr_m[idx - 1]), float(corr_m[idx]), float(corr_m[idx + 1]))
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-12:
+            lag_frames += float(clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+    norm = float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-12
+    return {
+        "offsetMs": round2(lag_frames * hop * 1000.0 / sr),
+        "correlation": round4(clamp(float(corr_m[idx]) / norm, -1.0, 1.0)),
+        "searchMs": round2(max_lag_sec * 1000.0),
+    }
+
+
+def _rms_envelope(x, sr: int, win_sec: float = 0.025, hop_sec: float = 0.010):
+    import numpy as np
+
+    win = max(1, int(round(win_sec * sr)))
+    hop = max(1, int(round(hop_sec * sr)))
+    if len(x) < win:
+        return np.zeros(0, dtype=np.float64)
+    energy = np.convolve(x.astype(np.float64) ** 2, np.ones(win) / win, mode="same")
+    return np.sqrt(np.maximum(energy[::hop], 0.0))
+
+
+def _match_onsets(ref_t, tgt_t, tol_sec: float):
+    import numpy as np
+
+    used = set()
+    matched = []
+    for rt in ref_t:
+        best = None
+        for j, tt in enumerate(tgt_t):
+            if j in used:
+                continue
+            d = abs(float(tt) - float(rt))
+            if d <= tol_sec and (best is None or d < best[0]):
+                best = (d, j)
+        if best is not None:
+            used.add(best[1])
+            matched.append((float(rt), float(tgt_t[best[1]]), float(best[0])))
+    matched_ref = {round(m[0], 6) for m in matched}
+    missed = [float(t) for t in ref_t if round(float(t), 6) not in matched_ref]
+    extra = [float(t) for j, t in enumerate(tgt_t) if j not in used]
+    return matched, missed, extra
+
+
+def match_audio(
+    ref_wav: str | None = None,
+    target_wav: str | None = None,
+    ref_file_ref: str | None = None,
+    target_file_ref: str | None = None,
+    onset_tolerance_ms: float = 50.0,
+    max_lag_ms: float = 1000.0,
+    max_report_onsets: int = 30,
+) -> dict:
+    """Aligned exact-match report for source vs generated audio.
+
+    Aligns target to ref by onset-envelope cross-correlation (sub-frame lag),
+    then scores level, 6-band balance, log-mel spectral distance, RMS envelope
+    correlation and onset precision/recall/F1. Use ``loss`` as the scalar
+    objective for a tuning loop; lower is better.
+    """
+    import librosa
+    import numpy as np
+
+    ref = ref_file_ref or ref_wav
+    target = target_file_ref or target_wav
+    if not ref or not target:
+        raise ValueError("Provide ref_wav/target_wav or ref_file_ref/target_file_ref")
+    if onset_tolerance_ms <= 0 or max_lag_ms <= 0:
+        raise ValueError("onset_tolerance_ms and max_lag_ms must be > 0")
+    ref_path = resolve_audio_path(ref)
+    target_path = resolve_audio_path(target)
+
+    sr = 22050
+    hop = 128
+    ry, _ = librosa.load(str(ref_path), sr=sr, mono=True)
+    ty, _ = librosa.load(str(target_path), sr=sr, mono=True)
+    if len(ry) == 0 or len(ty) == 0:
+        raise ValueError("One of the audio files is empty")
+
+    ref_env = librosa.onset.onset_strength(y=ry, sr=sr, hop_length=hop)
+    tgt_env = librosa.onset.onset_strength(y=ty, sr=sr, hop_length=hop)
+    offset = _fine_xcorr_offset_ms(ref_env, tgt_env, hop, sr, max_lag_sec=max_lag_ms / 1000.0)
+    off_samples = int(round(offset["offsetMs"] / 1000.0 * sr))
+    if off_samples > 0:
+        ref_al = ry
+        tgt_al = ty[off_samples:]
+    elif off_samples < 0:
+        ref_al = ry[-off_samples:]
+        tgt_al = ty
+    else:
+        ref_al = ry
+        tgt_al = ty
+    n = min(len(ref_al), len(tgt_al))
+    ref_al = ref_al[:n].astype(np.float64)
+    tgt_al = tgt_al[:n].astype(np.float64)
+
+    def rms(x):
+        return float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+
+    r_ref = rms(ref_al)
+    r_tgt = rms(tgt_al)
+    level_scale = (r_ref / r_tgt) if r_tgt > 1e-12 else 1.0
+    tgt_matched = tgt_al * level_scale
+
+    ref_spec = spectral_profile(ref_al, sr)
+    tgt_spec = spectral_profile(tgt_al, sr)
+    band_diffs = {}
+    band_errs = []
+    for name in ref_spec["bandDbRelative"]:
+        rel_ref = ref_spec["bandDbRelative"][name]
+        rel_tgt = tgt_spec["bandDbRelative"][name]
+        diff = round2(rel_tgt - rel_ref)
+        band_diffs[name] = {"refRelDb": rel_ref, "targetRelDb": rel_tgt, "targetMinusRefDb": diff}
+        band_errs.append(diff)
+    band_rms = float(np.sqrt(np.mean(np.square(band_errs)))) if band_errs else 0.0
+
+    n_fft = 2048
+    mel_hop = 512
+    mel_kw = dict(
+        sr=sr,
+        n_fft=n_fft,
+        hop_length=mel_hop,
+        n_mels=64,
+        fmin=30.0,
+        fmax=min(11000.0, sr / 2.0),
+        power=2.0,
+    )
+    mel_ref = librosa.feature.melspectrogram(y=ref_al, **mel_kw)
+    mel_tgt = librosa.feature.melspectrogram(y=tgt_matched, **mel_kw)
+    db_ref = librosa.power_to_db(mel_ref, ref=np.max, amin=1e-10, top_db=80.0)
+    db_tgt = librosa.power_to_db(mel_tgt, ref=np.max, amin=1e-10, top_db=80.0)
+    mel_diff = np.abs(db_ref - db_tgt)
+    mel_mean_abs = float(np.mean(mel_diff))
+    mel_median_abs = float(np.median(mel_diff))
+    mean_vec_ref = db_ref.mean(axis=1)
+    mean_vec_tgt = db_tgt.mean(axis=1)
+    denom = float(np.linalg.norm(mean_vec_ref) * np.linalg.norm(mean_vec_tgt)) + 1e-12
+    mel_cos = float(np.dot(mean_vec_ref, mean_vec_tgt) / denom)
+    db_ref_abs = 10.0 * np.log10(mel_ref + 1e-10)
+    db_tgt_abs = 10.0 * np.log10(mel_tgt + 1e-10)
+    mel_abs_mat = np.abs(db_ref_abs - db_tgt_abs)
+    mel_abs_mean = float(np.mean(mel_abs_mat))
+
+    e_ref = _rms_envelope(ref_al, sr)
+    e_tgt = _rms_envelope(tgt_matched, sr)
+    m = min(len(e_ref), len(e_tgt))
+    if m >= 2:
+        e_ref = e_ref[:m]
+        e_tgt = e_tgt[:m]
+        env_corr = float(np.corrcoef(e_ref, e_tgt)[0, 1]) if e_ref.std() > 1e-12 and e_tgt.std() > 1e-12 else 0.0
+        env_mean_abs_db = float(np.mean(np.abs(20.0 * np.log10((e_tgt + 1e-9) / (e_ref + 1e-9)))))
+        env_mean_abs_db = min(env_mean_abs_db, 120.0)
+    else:
+        env_corr = 0.0
+        env_mean_abs_db = 120.0
+
+    ref_onsets = librosa.onset.onset_detect(
+        y=ref_al, sr=sr, hop_length=256, units="time", backtrack=False
+    ).tolist()
+    tgt_onsets = librosa.onset.onset_detect(
+        y=tgt_matched, sr=sr, hop_length=256, units="time", backtrack=False
+    ).tolist()
+    matched, missed, extra = _match_onsets(ref_onsets, tgt_onsets, onset_tolerance_ms / 1000.0)
+    tp = len(matched)
+    precision = tp / len(tgt_onsets) if tgt_onsets else (1.0 if not ref_onsets else 0.0)
+    recall = tp / len(ref_onsets) if ref_onsets else (1.0 if not tgt_onsets else 0.0)
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+    ref_tex = harmonic_percussive_profile(ref_al, sr)
+    tgt_tex = harmonic_percussive_profile(tgt_matched, sr)
+
+    rms_db_diff = round2(to_db(r_tgt) - to_db(r_ref)) if r_ref > 0 and r_tgt > 0 else None
+    peak_ref = float(np.max(np.abs(ref_al))) if len(ref_al) else 0.0
+    peak_tgt = float(np.max(np.abs(tgt_al))) if len(tgt_al) else 0.0
+    peak_db_diff = round2(to_db(peak_tgt) - to_db(peak_ref)) if peak_ref > 0 and peak_tgt > 0 else None
+
+    band_component = min(band_rms / 6.0, 2.0)
+    mel_component = min(mel_abs_mean / 12.0, 2.0)
+    onset_component = 1.0 - f1
+    env_component = max(0.0, 1.0 - max(-1.0, min(1.0, env_corr)))
+    level_component = min(abs(rms_db_diff) / 6.0, 1.0) if rms_db_diff is not None else 1.0
+    loss = (
+        0.22 * band_component
+        + 0.30 * mel_component
+        + 0.20 * onset_component
+        + 0.13 * env_component
+        + 0.15 * level_component
+    )
+
+    report = {
+        "ref": {
+            "file": str(ref_path),
+            "durationSec": round2(len(ry) / sr),
+            "rmsDb": round2(to_db(r_ref)),
+            "peakDb": round2(to_db(peak_ref)),
+            "harmonicPercussive": ref_tex,
+        },
+        "target": {
+            "file": str(target_path),
+            "durationSec": round2(len(ty) / sr),
+            "rmsDb": round2(to_db(r_tgt)),
+            "peakDb": round2(to_db(peak_tgt)),
+            "harmonicPercussive": tgt_tex,
+        },
+        "alignment": {
+            "offsetMs": offset["offsetMs"],
+            "correlation": offset["correlation"],
+            "searchMs": offset["searchMs"],
+            "appliedShiftTargetSec": round4(off_samples / sr),
+            "alignedDurationSec": round2(n / sr),
+            "note": "Positive offsetMs means target events initially arrived later than ref; target was shifted to align.",
+        },
+        "level": {
+            "targetMinusRefRmsDb": rms_db_diff,
+            "targetMinusRefPeakDb": peak_db_diff,
+            "levelScaleAppliedToTarget": round4(level_scale),
+            "crestRefDb": round2(to_db(peak_ref) - to_db(r_ref)) if r_ref > 0 else None,
+            "crestTargetDb": round2(to_db(peak_tgt) - to_db(r_tgt)) if r_tgt > 0 else None,
+        },
+        "spectral": {
+            "bandsDbTargetMinusRef": band_diffs,
+            "bandRmsDb": round2(band_rms),
+            "refCentroidHz": ref_spec["centroidHz"],
+            "targetCentroidHz": tgt_spec["centroidHz"],
+            "centroidDiffHz": round2(tgt_spec["centroidHz"] - ref_spec["centroidHz"]),
+            "logMelMeanAbsDb": round2(mel_mean_abs),
+            "logMelMedianAbsDb": round2(mel_median_abs),
+            "logMelMeanSpectrumCosine": round4(mel_cos),
+            "logMelLevelMatchedAbsDb": round2(mel_abs_mean),
+        },
+        "envelope": {
+            "rmsEnvelopeCorrelation": round4(env_corr),
+            "rmsEnvelopeMeanAbsDb": round2(env_mean_abs_db),
+        },
+        "onsets": {
+            "toleranceMs": round2(onset_tolerance_ms),
+            "refCount": len(ref_onsets),
+            "targetCount": len(tgt_onsets),
+            "matchedCount": tp,
+            "missedCount": len(missed),
+            "extraCount": len(extra),
+            "precision": round4(precision),
+            "recall": round4(recall),
+            "f1": round4(f1),
+            "missed": [round4(t) for t in missed[:max_report_onsets]],
+            "extra": [round4(t) for t in extra[:max_report_onsets]],
+            "matchedMeanAbsOffsetMs": round2(float(np.mean([m[2] for m in matched])) * 1000.0) if matched else None,
+        },
+        "loss": round4(loss),
+        "lossComponents": {
+            "band": round4(band_component),
+            "logMel": round4(mel_component),
+            "onsets": round4(onset_component),
+            "envelope": round4(env_component),
+            "level": round4(level_component),
+        },
+        "note": (
+            "Spectral/onset scoring uses target normalized to ref RMS; absolute level delta is "
+            "reported separately. Align latency_comp_ms / trim windows until alignment.offsetMs ~ 0."
+        ),
+    }
+    return report

@@ -37,6 +37,12 @@ KICK_SUB_FLOOR_RATIO = 0.5
 # hi-hat bleed rather than backbeat snares.
 GHOST_SNARE_CONF_MAX = 0.70
 GHOST_SNARE_VEL_MAX = 0.40
+# Long files have loud peaks in some sections and quiet ghost hits/rolls in
+# others. Normalising onset flux by the whole-file maximum hides those quiet
+# hits, so normalise against a local running maximum instead (with a floor so
+# near-silent sections are not amplified into noise).
+LOCAL_NORM_WINDOW_SEC = 2.0
+LOCAL_NORM_FLOOR_FRAC = 0.20
 
 
 def _refine_onset(y, sr: int, t: float) -> float:
@@ -153,6 +159,7 @@ def _detect_band_onsets(y, sr: int, sensitivity: float) -> list[tuple[str, float
     kick+snare / kick+hat hits are not merged into a single onset."""
     import librosa
     import numpy as np
+    from scipy.ndimage import maximum_filter1d
 
     hop = 256
     n_fft = 2048
@@ -160,8 +167,13 @@ def _detect_band_onsets(y, sr: int, sensitivity: float) -> list[tuple[str, float
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
     sens = clamp(float(sensitivity), 0.0, 1.0)
     delta = clamp(0.14 - 0.10 * sens, 0.03, 0.20)
-    min_ratio = clamp(0.28 - 0.16 * sens, 0.08, 0.35)
+    # onset_detect returns the first frame crossing its threshold, which can be
+    # several frames before the spectral-flux peak. Threshold on the local peak
+    # so strong hits whose onset frame lands on the rising edge are not dropped.
+    min_ratio = clamp(0.26 - 0.16 * sens, 0.08, 0.32)
     wait = max(1, int(0.05 * sr / hop))
+    peak_ahead = max(2, int(0.02 * sr / hop))
+    local_win = max(1, int(LOCAL_NORM_WINDOW_SEC * sr / hop))
     band_defs = {"low": (30, 130), "mid": (250, 4000), "high": (5000, 16000)}
     out: list[tuple[str, float, float]] = []
     for band, (lo, hi) in band_defs.items():
@@ -173,7 +185,11 @@ def _detect_band_onsets(y, sr: int, sensitivity: float) -> list[tuple[str, float
         fmax = float(flux.max())
         if fmax <= 1e-9:
             continue
-        fn = flux / fmax
+        scale = np.maximum(
+            maximum_filter1d(flux, size=local_win, mode="nearest"),
+            fmax * LOCAL_NORM_FLOOR_FRAC,
+        )
+        fn = flux / np.maximum(scale, 1e-9)
         frames = librosa.onset.onset_detect(
             onset_envelope=fn,
             sr=sr,
@@ -184,7 +200,9 @@ def _detect_band_onsets(y, sr: int, sensitivity: float) -> list[tuple[str, float
             wait=wait,
         )
         for fr in frames:
-            ratio = float(fn[fr])
+            lo_idx = max(0, fr - 1)
+            hi_idx = min(len(fn), fr + peak_ahead + 1)
+            ratio = float(fn[lo_idx:hi_idx].max())
             if ratio < min_ratio:
                 continue
             t = float(librosa.frames_to_time(fr, sr=sr, hop_length=hop))
@@ -245,6 +263,15 @@ def _classify_for_band(band: str, f: dict) -> tuple[str, float] | None:
     if band == "high":
         if hf < 0.15:
             return None
+        # Airy, noisy high-frequency hits can carry low-mid/body bleed from a
+        # neighbouring snare tail; centroid/ZCR/air separate them from a snare.
+        noisy_hat = air >= 0.30 and centroid >= 7500.0 and f["zcr"] >= 0.22 and body < 0.55
+        if noisy_hat:
+            if decay > 0.5:
+                return "cymbal", round2(clamp(0.5 + hf * 0.4, 0.35, 0.95))
+            if decay > 0.12:
+                return "hh_open", round2(clamp(0.5 + hf * 0.4, 0.35, 0.95))
+            return "hh_closed", round2(clamp(0.5 + hf * 0.4, 0.35, 0.95))
         # Closed/open hats carry almost nothing below 300 Hz; a high-band hit with
         # real snare body (150-300 Hz) is a snare/crack, not a hat or generic perc.
         if body >= 0.20 and below300 >= 0.25 and (lowmid + mid) >= 0.15:
@@ -383,10 +410,15 @@ def extract_drum_pattern(
 
     raw = []
     for band, t_flux, ratio in candidates:
-        t = _refine_onset(y, sr, t_flux)
+        # Keep the spectral-flux onset time for event timing: _refine_onset snaps
+        # to the steepest amplitude rise, which can land 10-30 ms late on
+        # low-frequency kicks and collapses closely spaced roll hits. Features
+        # are still measured at the refined transient peak for classification.
+        t_feat = _refine_onset(y, sr, t_flux)
+        t = t_flux
         if t >= duration - 0.002:
             continue
-        f = _hit_features(y, sr, t, spectral_sec)
+        f = _hit_features(y, sr, t_feat, spectral_sec)
         if f is None:
             continue
         classified = _classify_for_band(band, f)
@@ -425,6 +457,26 @@ def extract_drum_pattern(
 
     rms_values = np.array([h["f"]["rms50"] for h in merged], dtype=float)
     v_ref = float(max(np.percentile(rms_values, 90), 1e-9))
+
+    # On files with a long lead-in/bleed, beat_this can report downbeats long
+    # before the drums enter. Anchor first_downbeat to the downbeat nearest the
+    # first strong hit instead of blindly taking downbeats[0].
+    if anchor == "first_downbeat":
+        candidates = beats_info.get("downbeats") or beats_info.get("beats") or []
+        if candidates:
+            first_strong = None
+            for h in merged:
+                v = clamp(math.sqrt(float(h["f"]["rms50"]) / v_ref), 0.15, 1.0)
+                if v >= 0.5:
+                    first_strong = h["time"]
+                    break
+            if first_strong is not None:
+                beat_origin_sec = min(
+                    (float(x) for x in candidates), key=lambda x: abs(x - first_strong)
+                )
+            else:
+                beat_origin_sec = float(candidates[0])
+            beat_origin_sec = clamp(beat_origin_sec, 0.0, max(0.0, duration - 1e-6))
 
     hits = []
     pre_origin_dropped = 0
@@ -659,6 +711,8 @@ def push_drum_pattern_to_bitwig(
     name: str | None = None,
     overwrite: bool = False,
     min_confidence: float = 0.0,
+    time_offset_sec: float = 0.0,
+    velocity_exponent: float = 1.0,
 ) -> dict:
     if not pattern_id or "/" in pattern_id or ".." in pattern_id:
         raise ValueError("Invalid pattern_id")
@@ -676,8 +730,19 @@ def push_drum_pattern_to_bitwig(
         raise ValueError("No populated pads found on the Drum Machine.")
 
     mapping: dict[str, dict] = {}
-    classes_present = sorted({h["hitClass"] for h in pattern.get("hits", [])})
     overrides = pad_map or {}
+
+    def hit_class(h: dict) -> str:
+        cls = h["hitClass"]
+        if (
+            cls == "snare"
+            and h.get("sourceBand") == "high"
+            and overrides.get("snare_ghost") not in (None, "")
+        ):
+            return "snare_ghost"
+        return cls
+
+    classes_present = sorted({hit_class(h) for h in pattern.get("hits", [])})
     mapping_notes = []
     for cls in classes_present:
         if cls in overrides and overrides[cls] not in (None, ""):
@@ -694,7 +759,7 @@ def push_drum_pattern_to_bitwig(
     filtered = [
         h
         for h in max_hits
-        if h["hitClass"] in mapping and float(h.get("confidence", 0.0)) >= min_confidence
+        if hit_class(h) in mapping and float(h.get("confidence", 0.0)) >= min_confidence
     ]
     if not filtered:
         raise ValueError(
@@ -702,18 +767,24 @@ def push_drum_pattern_to_bitwig(
             f"Classes present: {classes_present}; mapped: {sorted(mapping)}; mapping notes: {mapping_notes}"
         )
 
+    offset_beats = float(time_offset_sec) * float(pattern.get("bpm", 0.0) or 0.0) / 60.0
+    vel_exp = clamp(float(velocity_exponent), 0.25, 4.0)
     events = []
     for h in filtered:
-        raw = float(h["beats"])
+        raw = float(h["beats"]) + offset_beats
         snapped = round(raw / step_beats) * step_beats
         start = raw + (snapped - raw) * q
         start = max(0.0, start)
+        cls = hit_class(h)
+        vel = clamp(float(h["velocity"]), 0.05, 1.0)
+        if vel_exp != 1.0:
+            vel = clamp(vel ** vel_exp, 0.005, 1.0)
         events.append(
             {
-                "key": int(mapping[h["hitClass"]]["key"]),
+                "key": int(mapping[cls]["key"]),
                 "startBeats": start,
-                "velocity": clamp(float(h["velocity"]), 0.05, 1.0),
-                "class": h["hitClass"],
+                "velocity": vel,
+                "class": cls,
             }
         )
 
@@ -857,6 +928,7 @@ def push_drum_pattern_to_bitwig(
         "hitsDroppedByLength": dropped_by_length,
         "hitsFoldedToLoopStart": folded_to_loop_start,
         "quantizeRatio": q,
+        "velocityExponent": vel_exp,
         "patternBpm": round2(float(pattern_bpm)) if pattern_bpm is not None else None,
         "projectBpm": round2(float(live_bpm)) if live_bpm is not None else None,
         "tempoMismatch": tempo_mismatch,

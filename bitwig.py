@@ -1235,15 +1235,32 @@ def print_slot_to_arrangement(
     stop_margin_beats: float = 0.03,
     stop_lead_sec: float = 0.2,
     stop_other_launcher_tracks: bool = False,
+    mode: str = "auto",
+    replace_overlapping: bool = False,
+    name: str | None = None,
 ) -> dict:
-    """Real-time print of a launcher clip onto its track's Arrangement via global
-    arranger record: preflight -> stop -> setPosition -> arrangerRecord(true) ->
-    launchClip -> play if needed -> poll tightly to end_beats - effective margin ->
-    stop -> arrangerRecord(false) -> returnToArrangement(track). Cleanup always runs.
+    """Print a Launcher clip onto its track's Arrangement.
 
-    The effective stop margin is max(stop_margin_beats, stop_lead_sec * tempo / 60):
-    stop_lead_sec compensates for Bitwig control-surface/HTTP stop latency so a
-    looping clip does not wrap one extra hit past the bar line."""
+    mode='offline' writes a notes clip directly through Bitwig's 5.2 document/project API:
+    no transport playback, no Arranger Record; notes are copied/repeated across
+    start_beats..end_beats and the write runs in one Bitwig Undo transaction. It supports
+    notes clips only (Bitwig 5.2 SHA-gated reflection).
+
+    mode='realtime' preserves the original Arranger Record path: preflight -> stop ->
+    setPosition -> arrangerRecord(true) -> launchClip -> play if needed -> poll tightly
+    to end_beats - effective margin -> stop -> arrangerRecord(false) ->
+    returnToArrangement(track). Cleanup always runs.
+
+    mode='auto' (default) tries offline first and falls back to realtime only when the
+    slot is not a notes clip or the 5.2 reflection gate is unavailable. Overlap errors
+    are returned rather than silently falling back. Pass replace_overlapping=True to let
+    offline print clear Arrangement clips overlapping the target range.
+
+    The realtime effective stop margin is max(stop_margin_beats, stop_lead_sec * tempo / 60):
+    stop_lead_sec compensates for Bitwig control-surface/HTTP stop latency so a looping
+    clip does not wrap one extra hit past the bar line."""
+    if mode not in ("auto", "offline", "realtime"):
+        raise BridgeError("mode must be auto, offline, or realtime", 400, "bad_request")
     if not math.isfinite(float(start_beats)) or float(start_beats) < 0:
         raise BridgeError("start_beats must be >= 0", 400, "bad_request")
     if slot is None or int(slot) < 0:
@@ -1253,9 +1270,6 @@ def print_slot_to_arrangement(
     if not math.isfinite(float(stop_lead_sec)) or float(stop_lead_sec) < 0:
         raise BridgeError("stop_lead_sec must be >= 0", 400, "bad_request")
     track, session = resolve_track(track_name, track_index)
-    session, stopped_other_tracks = _print_preflight(
-        session, track["index"], bool(stop_other_launcher_tracks)
-    )
     probe = _probe_clip(track["index"], int(slot))
     if not probe.get("exists"):
         raise BridgeError(
@@ -1267,6 +1281,41 @@ def print_slot_to_arrangement(
     if not (end > start):
         raise BridgeError("end_beats must be greater than start_beats", 400, "bad_request")
     tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
+
+    offline_attempt_error: BridgeError | None = None
+    if mode in ("auto", "offline"):
+        body = {
+            "trackIndex": track["index"],
+            "slot": int(slot),
+            "startBeats": start,
+            "endBeats": end,
+            "apply": True,
+            "replaceOverlapping": bool(replace_overlapping),
+        }
+        if name:
+            body["name"] = name
+        try:
+            res = bridge_request(
+                "POST", "/v1/5.2/arranger/clip/print", body=body, timeout=60.0
+            )
+        except BridgeError as e:
+            if mode == "offline" or e.code not in ("not_notes_clip", "reflection_unavailable"):
+                raise
+            offline_attempt_error = e
+        else:
+            res["ok"] = bool(res.get("ok", True))
+            res["mode"] = "offline"
+            res["track"] = {"index": track["index"], "name": track["name"]}
+            res["slot"] = int(slot)
+            res["startBeats"] = start
+            res["endBeats"] = end
+            res["durationBeats"] = round(end - start, 4)
+            res["tempo"] = tempo
+            return res
+
+    session, stopped_other_tracks = _print_preflight(
+        session, track["index"], bool(stop_other_launcher_tracks)
+    )
     lead_beats = float(stop_lead_sec) * tempo / 60.0
     effective_margin = max(float(stop_margin_beats), lead_beats)
     stop_at = end - effective_margin
@@ -1340,6 +1389,7 @@ def print_slot_to_arrangement(
     ok = play_error is None and not timed_out and not cleanup_errors
     result = {
         "ok": ok,
+        "mode": "realtime",
         "track": {"index": track["index"], "name": track["name"]},
         "slot": int(slot),
         "startBeats": start,
@@ -1365,6 +1415,11 @@ def print_slot_to_arrangement(
         "cleanupErrors": cleanup_errors,
         "finalTransport": final_transport,
     }
+    if offline_attempt_error is not None:
+        result["offlineFallback"] = {
+            "code": offline_attempt_error.code,
+            "message": str(offline_attempt_error),
+        }
     if play_error:
         result["error"] = play_error
     elif timed_out:

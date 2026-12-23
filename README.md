@@ -84,7 +84,7 @@ Optional environment overrides (none are required for normal operation; `run.sh`
 | `import_clip(slot, path, ...)` | Import `.bwmcp`/`.mid`/`.wav` via the bridge (undoable in Bitwig). `overwrite=false` default; snapshot when replacing. |
 | `delete_clip(slot, ...)` | Delete a slot clip (snapshot first for Drum Machine tracks). |
 | `transport(action, tempo?, beats?, enabled?, track_name?, track_index?, slot?)` | `play`, `continue`, `stop`, `togglePlay`, `undo`, `redo`, `setTempo` (20..999), `setPosition` (`beats`), `arrangerRecord` (`enabled`), `returnToArrangement` (optional track; global when omitted), `launchClip` (track + `slot`). Returns action extras + transport state (`positionBeats`, `arrangerRecordEnabled`). |
-| `print_slot_to_arrangement(slot, track_name?, track_index?, start_beats=0, end_beats?, timeout_sec?, poll_interval_sec=0.1, stop_margin_beats=0.03, stop_lead_sec=0.2, stop_other_launcher_tracks=false)` | Real-time print of a launcher clip onto its track's Arrangement. Pre-flight refuses other record-armed tracks (`other_tracks_armed`) and other playing/queued Launcher clips (`other_launcher_playing`, or stop them with `stop_other_launcher_tracks=true`). Sequence: stop → setPosition → arrangerRecord(true) → launchClip → play only if needed → tightly poll playhead to the stop target → stop → arrangerRecord(false) → returnToArrangement(track); cleanup always runs. Effective stop margin is `max(stop_margin_beats, stop_lead_sec * tempo / 60)` — `stop_lead_sec` compensates Bitwig control-surface stop latency so a looping clip does not wrap past `end_beats`. Returns `ok`, `stopTargetBeats`, `stopEffectiveMarginBeats`, `preflight`, actions, `timedOut`, `lastPositionBeats`, `cleanupErrors`, final transport. Usable via `start_job` for long prints. |
+| `print_slot_to_arrangement(slot, track_name?, track_index?, start_beats=0, end_beats?, timeout_sec?, poll_interval_sec=0.1, stop_margin_beats=0.03, stop_lead_sec=0.2, stop_other_launcher_tracks=false, mode="auto", replace_overlapping=false, name?)` | Print a launcher clip onto its track's Arrangement. `mode="auto"` (default) tries **offline notes-clip print** first and falls back to realtime only for audio clips or unavailable 5.2 reflection; `mode="offline"` requires a Bitwig notes clip and writes directly through the SHA-gated document API with no transport playback and one Bitwig Undo transaction. Offline print repeats notes across `start_beats..end_beats`, supports `replace_overlapping=true` to clear overlapping Arrangement clips, and returns `mode:"offline"`, `source`, `range`, `output`, `overlaps`, `replacedOverlapping`, `undo`, `verified`, and `warnings`. `mode="realtime"` preserves the original Arranger Record pass: preflight refuses other record-armed tracks (`other_tracks_armed`) and other playing/queued Launcher clips (`other_launcher_playing`, or stop them with `stop_other_launcher_tracks=true`); sequence stop → setPosition → arrangerRecord(true) → launchClip → play only if needed → tightly poll playhead to the stop target → stop → arrangerRecord(false) → returnToArrangement(track); cleanup always runs. Effective stop margin is `max(stop_margin_beats, stop_lead_sec * tempo / 60)`. Realtime returns `mode:"realtime"`, `stopTargetBeats`, `stopEffectiveMarginBeats`, `preflight`, actions, `timedOut`, `lastPositionBeats`, `cleanupErrors`, final transport. Usable via `start_job` for long prints. |
 | `restore_snapshot(snapshot_id)` | Imported clips are re-imported from `sourceFile`; grid clips are re-written note-for-note at 1/64-beat resolution. Both paths then restore stored Launcher container fields (`name`, `loopStart`, `loopLength`, `playStart`, `playStop`, `loopEnabled`) via `POST /v1/clip/properties`. |
 | `list_snapshots(track_name?, slot?, limit?)` | List snapshots newest-first. |
 
@@ -123,10 +123,11 @@ Snapshots are skipped for non-drum tracks (audio clips cannot be reconstructed).
 | Tool | Key behavior |
 | --- | --- |
 | `dsp_status` | Paths, disk free, versions, bridge reachability. |
-| `extract_drum_pattern(wav_path, is_full_mix=false, target_bpm?, sensitivity=0.5, include_hits=false, anchor="file_start", start_sec?, end_sec?, ghost_conf_max=0.70, ghost_vel_max=0.40)` | Multi-band spectral-flux onsets (low 30–130 Hz / mid / high) + rule-based classification into `kick`, `snare`, `hh_closed`, `hh_open`, `tom`, `cymbal`, `perc`. BPM is fitted from the beat sequence (half-beat insertions/skips handled) instead of a frame-quantized median gap. `kick`/`snare` co-onsets (±20 ms) are arbitrated against absolute 30–100 Hz sub energy relative to the clip's solo-kick p75; snares require 150–300 Hz body, and high-band snare candidates with `confidence < ghost_conf_max` and `velocity < ghost_vel_max` are dropped as hat bleed (`coOnsetKicksDropped`/`ghostSnaresDropped` reported). Optional Demucs isolation for full mixes; stem cache capped at 10 runs. `start_sec`/`end_sec` crop before Demucs/analysis (times relative to slice). `anchor="file_start"` (default, `t=0` of WAV) or `"first_downbeat"` (shifts beat 0 to first downbeat/beat, drops pre-origin hits); pattern stores `anchor`, `beatOriginSec`, `slice`, `sourceTimeSec`. |
-| `push_drum_pattern_to_bitwig(pattern_id, slot, track_name?, pad_map?, quantize_ratio=1.0, step_beats=0.25, length_beats?, name?, overwrite=false, min_confidence=0.0)` | Maps classes to live kit pad names, emits `.bwmcp` notes, imports via `/v1/clip/import`. `quantize_ratio` 1 = hard grid, 0 = raw timing, in-between blends. Reports `patternBpm`, `projectBpm`, `tempoMismatch`, and `tempoWarning` when source BPM differs from live project tempo by >2 BPM. |
+| `extract_drum_pattern(wav_path, is_full_mix=false, target_bpm?, sensitivity=0.5, include_hits=false, anchor="file_start", start_sec?, end_sec?, ghost_conf_max=0.70, ghost_vel_max=0.40)` | Multi-band spectral-flux onsets (low 30–130 Hz / mid / high) + rule-based classification into `kick`, `snare`, `hh_closed`, `hh_open`, `tom`, `cymbal`, `perc`. BPM is fitted from the beat sequence (half-beat insertions/skips handled) instead of a frame-quantized median gap. `kick`/`snare` co-onsets (±20 ms) are arbitrated against absolute 30–100 Hz sub energy relative to the clip's solo-kick p75; snares require 150–300 Hz body, and high-band snare candidates with `confidence < ghost_conf_max` and `velocity < ghost_vel_max` are dropped as hat bleed (`coOnsetKicksDropped`/`ghostSnaresDropped` reported). Optional Demucs isolation for full mixes; stem cache capped at 10 runs. `start_sec`/`end_sec` crop before Demucs/analysis (times relative to slice). `anchor="file_start"` (default, `t=0` of WAV) or `"first_downbeat"` (shifts beat 0 to the downbeat nearest the first strong hit, dropping pre-origin hits; avoids a quiet/bleed lead-in downbeat); pattern stores `anchor`, `beatOriginSec`, `slice`, `sourceTimeSec`. Onset acceptance uses the local spectral-flux peak ahead of librosa's onset frame (not just the rising-edge frame), and airy high-frequency hits with high centroid/ZCR are kept as hats rather than misclassified as snares from low-mid bleed. Long files normalise flux against a 2 s running maximum (with a 20% global floor) so quiet ghost hits/rolls are not hidden by loud sections; event timing uses the spectral-flux onset frame while features are measured at the refined transient peak. |
+| `push_drum_pattern_to_bitwig(pattern_id, slot, track_name?, pad_map?, quantize_ratio=1.0, step_beats=0.25, length_beats?, name?, overwrite=false, min_confidence=0.0, time_offset_sec=0.0)` | Maps classes to live kit pad names, emits `.bwmcp` notes, imports via `/v1/clip/import`. `quantize_ratio` 1 = hard grid, 0 = raw timing, in-between blends. `time_offset_sec` shifts every note (use `-pre_roll` when pad samples were sliced with pre-roll so audio stays aligned). When `pad_map` includes `snare_ghost`, high-band snare hits are mapped to that pad separately from mid-band main snares. Reports `patternBpm`, `projectBpm`, `tempoMismatch`, and `tempoWarning` when source BPM differs from live project tempo by >2 BPM. |
 | `analyze_audio(wav_path, run_stems=false, transcribe_midi=true, precise_beats=false, start_sec?, end_sec?)` | Levels, band profile, harmonic/percussive texture, key, tempo, optional Demucs stems/energy shares, Basic Pitch transcription (`.mid` + events JSON), heuristic instrument hints, optional beat_this beats. Percussive audio suppresses key (`key: null`, `rawKey` retained); harmonic-only tempo estimates are marked `advisory`. `start_sec`/`end_sec` slice the file before all analysis including Demucs and transcription; response reports `slice` and `analyzedFile`. |
 | `compare_tracks(ref_wav, target_wav)` | Tempo/key comparison, onset-envelope offset, per-band dB differences, masking hotspots. Includes `harmonicPercussive` per file, `tempo.refConfidence`/`targetConfidence`/`lowConfidence`, `projectBpm`, and key suppression for percussive sources. |
+| `match_audio(ref_wav, target_wav, ref_file_ref?, target_file_ref?, onset_tolerance_ms=50, max_lag_ms=1000, max_report_onsets=30)` | Aligned exact-match scorer for source-vs-generated matching loops. Aligns target to ref by sub-frame onset-envelope cross-correlation, then reports absolute level delta (RMS/peak), 6-band deltas, log-mel spectral distance (relative and level-matched), RMS-envelope correlation, onset precision/recall/F1 with missed/extra onset times, harmonic/percussive fractions, and a scalar `loss` (lower is better) with component breakdown. |
 | `search_samples(wav_path?, file_ref?, start_sec?, end_sec?, scopes?, name_contains?, path_contains?, max_duration_sec=4.0, min_duration_sec=0.02, limit=10, min_score=0.0, rebuild=false, max_files?)` | Fingerprint-based similarity search over `installed` Bitwig factory samples, `assets`, `project`, `samples`, or `all`. Returns ranked matches with score + breakdown (mel spectral shape, MFCC timbre, envelope shape, duration, decay). Fingerprints cached on disk by path+mtime+size; cold library scan is available through `start_job` as `search_samples`. |
 
 ### Launcher vs Arrangement
@@ -137,9 +138,13 @@ supported:
 - **Hybrid audition:** `transport(action="setPosition", beats=...)` + `transport(action="launchClip", track_name=..., slot=...)`
   (launching from stopped starts playback itself) — Bitwig's per-track launcher override locks the beat against
   Arrangement WAV/vocal tracks. Release with `transport(action="returnToArrangement", track_name=...)`.
-- **Print to Arrangement:** `print_slot_to_arrangement(...)` records the launched clip onto the track timeline in
-  real time via global Arranger Record. Verified on a scratch clip at beat 1000 (80 BPM, 4 beats): recorded in ~3 s,
-  cleanup disabled Arranger Record and returned the track, and one Bitwig Undo reverted the pass.
+- **Print to Arrangement:** `print_slot_to_arrangement(...)` now prefers an **offline notes-clip write**
+  (`mode="auto"`/`"offline"`): the bridge copies/repeats the Launcher clip's notes into an Arrangement `wH2`
+  clip through Bitwig 5.2's SHA-gated document API, with no transport playback or Arranger Record and a single
+  Undo step. It was verified on a scratch 4-beat/4-note clip printed to 8 beats (8 notes, `verified=true`); one
+  Undo removed the clip, and `replaceOverlapping=true` replaced an existing scratch clip in one Undo step that
+  restored the original clip. Audio clips or unavailable reflection fall back to the original real-time Arranger
+  Record path (`mode="realtime"`), which was verified at beat 1000 (80 BPM, 4 beats) in ~3 s.
 
 `afterTrackInsertionPoint().insertFile()` (dropping `.bwmcp` directly onto the Arrangement) and `createArrangerCursorClip`
 remain untested/unexposed.
@@ -151,12 +156,33 @@ a cold `extract_drum_pattern(is_full_mix=true)` is ~40 s end-to-end. Use:
 
 - `start_job(operation, parameters)` → returns `{jobId, status: "pending", ...}` immediately.
   Whitelisted operations: `extract_drum_pattern`, `push_drum_pattern_to_bitwig`, `analyze_audio`,
-  `compare_tracks`, `search_samples`, `print_slot_to_arrangement`.
+  `compare_tracks`, `match_audio`, `search_samples`, `print_slot_to_arrangement`.
 - `get_job_status(job_id, wait_seconds=0)` → poll; optional blocking wait up to 60 s. Completed jobs
   include `result` (same payload as the synchronous tool); failures include `error`.
 
 Synchronous tools remain available for quick calls (<~5 s). Jobs are in-memory (last 20) and daemon
 threads; results/artifacts are still cached on disk.
+
+### Match loop script
+
+`scripts/match_loop.py` runs the render → `match_audio` → parameter-sweep loop against a reference
+slice. It renders the Arrangement range with `bitwig-core-mcp`'s `render_audio_to_wav`, scores each
+candidate with `match_audio`, and performs one coordinate pass over the supplied
+`--param NAME=v1,v2,...` list. By default it **restores every touched device parameter** when done;
+pass `--apply-best` to leave the best values applied. Example:
+
+```sh
+cd drum-mcp
+.venv/bin/python scripts/match_loop.py \
+  --ref "/home/john/Downloads/2 Drums.mp3" \
+  --ref-start-sec 16.875 --ref-end-sec 23.5417 \
+  --track-index 0 --start-beats 20.25 --end-beats 28.25 \
+  --latency-comp-ms 139 \
+  --param "LoPass=0.8,0.9,1.0" --param "Reverb=0.0,0.1,0.2"
+```
+
+Each render is realtime (capture takes the range duration + pre-roll/tail), so keep the sweep short
+(2–4 bars) and note that `match_audio` aligns capture-latency jitter before scoring.
 
 ## Artifacts
 
@@ -180,6 +206,6 @@ SMOKE_BITWIG=1 .venv/bin/python test/smoke.py   # also pushes into slot 7 and de
 .venv/bin/python scripts/replay_fixtures.py --include-writes
 ```
 
-The smoke test generates synthetic drum + comparison-target fixtures in `/tmp`, exercises all 27 synchronous tools
+The smoke test generates synthetic drum + comparison-target fixtures in `/tmp`, exercises all 28 synchronous tools
 plus `start_job`/`get_job_status`, and requires slot 7 on the default drum track to be empty.
 Set `SMOKE_ARRANGEMENT=1` to also run a print-to-Arrangement pass at beat 1000 and undo it.
