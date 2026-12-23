@@ -394,6 +394,33 @@ def set_device_param(
 
 
 @mcp.tool(
+    title="Assign Drum Machine to track",
+    description=(
+        "Insert a Drum Machine device on an Instrument track using the public Extension API. "
+        "Resolve the track by track_name or track_index. position is end (default), start, "
+        "before, after, or replace; before/after/replace require device_index or device_name "
+        "to identify the existing device. Returns the resolved track and inserted/replaced "
+        "device info with index/name/preset/hasDrumPads."
+    ),
+)
+def assign_drum_machine(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    position: Literal["end", "start", "before", "after", "replace"] = "end",
+    device_index: int | None = None,
+    device_name: str | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.assign_drum_machine,
+        track_name=track_name,
+        track_index=track_index,
+        position=position,
+        device_index=device_index,
+        device_name=device_name,
+    )
+
+
+@mcp.tool(
     title="Inspect Drum Machine kit",
     description="Read the Drum Machine on a track: populated pads (MIDI key, name, mute, solo, volume, pan) and the active remote-control page. Pad names are kit-specific — always use this instead of assuming General MIDI.",
 )
@@ -406,7 +433,11 @@ def inspect_drum_kit(track_name: str | None = None, track_index: int | None = No
 
 @mcp.tool(
     title="Set pad or macro parameters",
-    description="Change pad mute/solo/volume/pan (by pad_key or pad_name) and/or a Drum Machine remote control (param_index or param_name, value 0..1). Volume and value are normalized 0..1; pan is -1..1.",
+    description=(
+        "Change pad mute/solo/volume/pan/name (by pad_key or pad_name), clear all pad "
+        "mutes/solos, and/or set a Drum Machine remote control (param_index or param_name, "
+        "value 0..1). Volume and value are normalized 0..1; pan is -1..1."
+    ),
 )
 def set_drum_params(
     track_name: str | None = None,
@@ -417,6 +448,9 @@ def set_drum_params(
     solo: bool | None = None,
     volume: float | None = None,
     pan: float | None = None,
+    pad_label: str | None = None,
+    clear_pad_mutes: bool = False,
+    clear_pad_solos: bool = False,
     param_index: int | None = None,
     param_name: str | None = None,
     value: float | None = None,
@@ -432,6 +466,9 @@ def set_drum_params(
             solo=solo,
             volume=volume,
             pan=pan,
+            pad_label=pad_label,
+            clear_pad_mutes=clear_pad_mutes,
+            clear_pad_solos=clear_pad_solos,
             param_index=param_index,
             param_name=param_name,
             value=value,

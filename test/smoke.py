@@ -22,6 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SERVER_DIR = HERE.parent
 TRACK = os.environ.get("TRACK_NAME", "Acoustic Drums Kit 3 Clean")
+TRACK_INDEX = int(os.environ.get("TRACK_INDEX", "0"))
 SLOT = int(os.environ.get("SLOT", "7"))
 EXISTING_SLOT = int(os.environ.get("EXISTING_SLOT", "3"))
 SMOKE_BASE = Path.home() / ".cache" / "drumsmcp" / "smoke"
@@ -158,6 +159,7 @@ async def run():
                     "write_clip",
                     "list_devices",
                     "set_device_param",
+                    "assign_drum_machine",
                     "inspect_drum_kit",
                     "set_drum_params",
                     "read_drum_pattern",
@@ -476,7 +478,7 @@ async def run():
                 txt[:400],
             )
 
-            res, txt = await call("launch_clip", {"track_name": TRACK, "slot": -1})
+            res, txt = await call("launch_clip", {"track_index": TRACK_INDEX, "slot": -1})
             check(
                 "launch_clip rejects invalid slot",
                 res.isError is True and "bad_request" in txt,
@@ -507,7 +509,7 @@ async def run():
             await call("transport", {"action": "stop"})
             await call("transport", {"action": "setPosition", "beats": orig_position})
 
-            res, txt = await call("read_clip", {"track_name": TRACK, "slot": EXISTING_SLOT})
+            res, txt = await call("read_clip", {"track_index": TRACK_INDEX, "slot": EXISTING_SLOT})
             data = json.loads(txt) if txt.startswith("{") else {}
             rd = data.get("data", {}) if isinstance(data, dict) else {}
             seed_created = False
@@ -515,7 +517,7 @@ async def run():
                 seed_res, seed_txt = await call(
                     "write_clip",
                     {
-                        "track_name": TRACK,
+                        "track_index": TRACK_INDEX,
                         "slot": EXISTING_SLOT,
                         "notes": [
                             {"pitch": 36, "startBeats": 0.0, "durationBeats": 0.25, "velocity": 100},
@@ -527,7 +529,7 @@ async def run():
                 if not seed_created:
                     check("seed scratch notes clip", False, seed_txt[:300])
             try:
-                res, txt = await call("read_clip", {"track_name": TRACK, "slot": EXISTING_SLOT})
+                res, txt = await call("read_clip", {"track_index": TRACK_INDEX, "slot": EXISTING_SLOT})
                 data = json.loads(txt) if txt.startswith("{") else {}
                 rd = data.get("data", {}) if isinstance(data, dict) else {}
                 check(
@@ -540,8 +542,8 @@ async def run():
                 )
             finally:
                 if seed_created:
-                    await call("delete_clip", {"track_name": TRACK, "slot": EXISTING_SLOT})
-            res, txt = await call("write_clip", {"track_name": TRACK, "slot": 7, "notes": []})
+                    await call("delete_clip", {"track_index": TRACK_INDEX, "slot": EXISTING_SLOT})
+            res, txt = await call("write_clip", {"track_index": TRACK_INDEX, "slot": 7, "notes": []})
             check(
                 "write_clip validates empty notes",
                 res.isError is True and "bad_request" in txt,
@@ -599,7 +601,7 @@ async def run():
             res, txt = await call("transport", {"action": "returnToArrangement"})
             check("transport returnToArrangement", not res.isError, txt[:200])
 
-            res, txt = await call("inspect_drum_kit", {"track_name": TRACK})
+            res, txt = await call("inspect_drum_kit", {"track_index": TRACK_INDEX})
             check(
                 "inspect_drum_kit",
                 (not res.isError) and "Kick" in txt and "Remote controls" in txt,
@@ -607,15 +609,15 @@ async def run():
             )
 
             res, txt = await call(
-                "set_drum_params", {"track_name": TRACK, "pad_name": "Rim", "mute": True}
+                "set_drum_params", {"track_index": TRACK_INDEX, "pad_name": "Rim", "mute": True}
             )
             check("set_drum_params mute", (not res.isError) and "mute=true" in txt, txt)
             res, txt = await call(
-                "set_drum_params", {"track_name": TRACK, "pad_name": "Rim", "mute": False}
+                "set_drum_params", {"track_index": TRACK_INDEX, "pad_name": "Rim", "mute": False}
             )
             check("set_drum_params unmute", (not res.isError) and "mute=false" in txt, txt)
 
-            res, txt = await call("read_drum_pattern", {"track_name": TRACK, "slot": SLOT})
+            res, txt = await call("read_drum_pattern", {"track_index": TRACK_INDEX, "slot": SLOT})
             if "is empty" not in txt:
                 raise RuntimeError(f"Slot {SLOT} on '{TRACK}' is not empty: {txt}")
             check("slot empty", True, txt)
@@ -623,7 +625,7 @@ async def run():
             res, txt = await call(
                 "write_drum_pattern",
                 {
-                    "track_name": TRACK,
+                    "track_index": TRACK_INDEX,
                     "slot": SLOT,
                     "step_beats": 0.25,
                     "grid": {
@@ -642,7 +644,7 @@ async def run():
 
             res, txt = await call(
                 "read_drum_pattern",
-                {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+                {"track_index": TRACK_INDEX, "slot": SLOT, "step_size": 0.25},
             )
             check(
                 "read_drum_pattern (after grid write)",
@@ -658,7 +660,7 @@ async def run():
                     "print_slot_to_arrangement",
                     {
                         "slot": SLOT,
-                        "track_name": TRACK,
+                        "track_index": TRACK_INDEX,
                         "start_beats": 1000.0,
                         "end_beats": 1004.0,
                         "timeout_sec": 20.0,
@@ -683,7 +685,7 @@ async def run():
 
             res, txt = await call(
                 "write_drum_pattern",
-                {"track_name": TRACK, "slot": SLOT, "grid": {"Kick": "x..."}},
+                {"track_index": TRACK_INDEX, "slot": SLOT, "grid": {"Kick": "x..."}},
             )
             check(
                 "overwrite=false refused",
@@ -694,7 +696,7 @@ async def run():
             res, txt = await call(
                 "write_drum_pattern",
                 {
-                    "track_name": TRACK,
+                    "track_index": TRACK_INDEX,
                     "slot": SLOT,
                     "overwrite": True,
                     "name": "Smoke Groove",
@@ -718,17 +720,17 @@ async def run():
 
             res, txt = await call_until(
                 "read_drum_pattern",
-                {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+                {"track_index": TRACK_INDEX, "slot": SLOT, "step_size": 0.25},
                 lambda t: "Notes: 14" in t,
             )
             check("undo restored grid clip", (not res.isError) and "Notes: 14" in txt, txt)
 
-            res, txt = await call("delete_clip", {"track_name": TRACK, "slot": SLOT})
+            res, txt = await call("delete_clip", {"track_index": TRACK_INDEX, "slot": SLOT})
             data = json.loads(txt) if txt.startswith("{") else {}
             check("delete_clip", (not res.isError) and data.get("deleted") is True, txt)
             delete_snapshot_id = data.get("snapshotId")
 
-            res, txt = await call("read_drum_pattern", {"track_name": TRACK, "slot": SLOT})
+            res, txt = await call("read_drum_pattern", {"track_index": TRACK_INDEX, "slot": SLOT})
             check("slot empty after delete", (not res.isError) and "is empty" in txt, txt)
 
             if delete_snapshot_id:
@@ -740,7 +742,7 @@ async def run():
                 )
                 res, txt = await call_until(
                     "read_drum_pattern",
-                    {"track_name": TRACK, "slot": SLOT, "step_size": 0.25},
+                    {"track_index": TRACK_INDEX, "slot": SLOT, "step_size": 0.25},
                     lambda t: "Notes: 14" in t and "Kick" in t,
                 )
                 check(
@@ -749,12 +751,107 @@ async def run():
                     txt,
                 )
                 res, txt = await call(
-                    "list_snapshots", {"track_name": TRACK, "slot": SLOT, "limit": 3}
+                    "list_snapshots", {"track_index": TRACK_INDEX, "slot": SLOT, "limit": 3}
                 )
                 check("list_snapshots", (not res.isError) and "slot" in txt, txt)
-                res, txt = await call("delete_clip", {"track_name": TRACK, "slot": SLOT})
+                res, txt = await call("delete_clip", {"track_index": TRACK_INDEX, "slot": SLOT})
                 data = json.loads(txt) if txt.startswith("{") else {}
                 check("delete_clip cleanup", (not res.isError) and data.get("deleted") is True, txt)
+
+            # ---------------- assign drum machine + pad manipulation (scratch only) ----------------
+            from bitwig_core_mcp import core as core_client
+            from bitwig_core_mcp.bridge import bridge_request
+
+            scratch_name = "Drum Smoke Track"
+            copy_name = "Drum Smoke Kit Copy"
+            try:
+                created = core_client.create_track(
+                    track_type="instrument", position=-1, name=scratch_name
+                )
+                scratch_idx = created.get("data", {}).get("track", {}).get("index")
+                check("create scratch track", scratch_idx is not None, str(created)[:300])
+                if scratch_idx is not None:
+                    res, txt = await call(
+                        "assign_drum_machine",
+                        {"track_index": scratch_idx, "position": "end"},
+                    )
+                    data = json.loads(txt) if txt.startswith("{") else {}
+                    dev = data.get("data", {}).get("device", {})
+                    check(
+                        "assign_drum_machine",
+                        (not res.isError)
+                        and data.get("ok") is True
+                        and dev.get("name") == "Drum Machine"
+                        and dev.get("hasDrumPads") is True,
+                        txt[:400],
+                    )
+                    res, txt = await call("inspect_drum_kit", {"track_index": scratch_idx})
+                    check(
+                        "inspect assigned kit",
+                        (not res.isError) and "Drum Machine" in txt,
+                        txt[:300],
+                    )
+
+                dup = core_client.duplicate_track(track_index=TRACK_INDEX, name=copy_name)
+                copy_idx = dup.get("data", {}).get("track", {}).get("index")
+                check("duplicate kit for pad test", copy_idx is not None, str(dup)[:300])
+                if copy_idx is not None:
+                    kit = bridge_request(
+                        "GET", "/v1/kit", query={"trackIndex": copy_idx}, timeout=20
+                    )
+                    pads = kit.get("pads") or []
+                    check("duplicated kit has pads", len(pads) > 0, f"pads={len(pads)}")
+                    if pads:
+                        pad_key = int(pads[0]["key"])
+                        res, txt = await call(
+                            "set_drum_params",
+                            {
+                                "track_index": copy_idx,
+                                "pad_key": pad_key,
+                                "pad_label": "Smoke Pad",
+                                "mute": True,
+                            },
+                        )
+                        check(
+                            "set_drum_params rename+mute",
+                            (not res.isError)
+                            and "Smoke Pad" in txt
+                            and "mute=true" in txt,
+                            txt[:400],
+                        )
+                        res, txt = await call(
+                            "set_drum_params",
+                            {"track_index": copy_idx, "clear_pad_mutes": True},
+                        )
+                        check(
+                            "set_drum_params clear_pad_mutes",
+                            (not res.isError) and "mutes" in txt,
+                            txt[:400],
+                        )
+                        kit2 = bridge_request(
+                            "GET", "/v1/kit", query={"trackIndex": copy_idx}, timeout=20
+                        )
+                        p2 = next(
+                            (p for p in kit2.get("pads", []) if int(p["key"]) == pad_key),
+                            {},
+                        )
+                        check(
+                            "pad rename+mute cleared readback",
+                            p2.get("name") == "Smoke Pad" and p2.get("mute") is False,
+                            f"name={p2.get('name')!r} mute={p2.get('mute')}",
+                        )
+            finally:
+                for target_name in (copy_name, scratch_name):
+                    try:
+                        tracks = core_client.list_tracks().get("data", {}).get("tracks", [])
+                        matches = [t for t in tracks if t.get("name") == target_name]
+                        if matches:
+                            core_client.remove_track(
+                                track_index=matches[0].get("index"),
+                                expected_name=target_name,
+                            )
+                    except Exception:
+                        pass
 
             if os.environ.get("SMOKE_BITWIG") == "1":
                 res, txt = await call("extract_drum_pattern", {"wav_path": drums, "target_bpm": 120})
@@ -764,7 +861,7 @@ async def run():
                     {
                         "pattern_id": pid,
                         "slot": SLOT,
-                        "track_name": TRACK,
+                        "track_index": TRACK_INDEX,
                         "length_beats": 4,
                         "overwrite": True,
                     },
@@ -775,7 +872,7 @@ async def run():
                     (not res.isError) and data.get("ok") is True,
                     txt[:400],
                 )
-                res, txt = await call("delete_clip", {"track_name": TRACK, "slot": SLOT})
+                res, txt = await call("delete_clip", {"track_index": TRACK_INDEX, "slot": SLOT})
                 data = json.loads(txt) if txt.startswith("{") else {}
                 check("push cleanup", (not res.isError) and data.get("deleted") is True, txt)
 

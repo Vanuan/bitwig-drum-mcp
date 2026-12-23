@@ -321,6 +321,63 @@ def set_device_param(
     )
 
 
+def assign_drum_machine(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    position: str = "end",
+    device_index: int | None = None,
+    device_name: str | None = None,
+) -> dict:
+    """Insert a Drum Machine device on an instrument track at the requested chain position."""
+    pos = (position or "end").strip().lower()
+    if pos not in ("start", "end", "before", "after", "replace"):
+        raise BridgeError(
+            "position must be start, end, before, after, or replace.", 400, "bad_request"
+        )
+    if device_index is not None:
+        if isinstance(device_index, bool) or not isinstance(device_index, int) or device_index < 0:
+            raise BridgeError("device_index must be a non-negative integer.", 400, "bad_request")
+    if device_name is not None and not isinstance(device_name, str):
+        raise BridgeError("device_name must be a string.", 400, "bad_request")
+    if pos in ("before", "after", "replace") and device_index is None and not (
+        device_name is not None and device_name.strip()
+    ):
+        raise BridgeError(
+            "device_index or device_name is required when position is before, after, or replace.",
+            400,
+            "bad_request",
+        )
+    track, _ = resolve_track(track_name, track_index)
+    body: dict = {"trackIndex": track["index"], "position": pos}
+    if device_index is not None:
+        body["deviceIndex"] = int(device_index)
+    if device_name is not None and device_name.strip():
+        body["deviceName"] = device_name.strip()
+    res = bridge_request("POST", "/v1/track/drum-machine", body=body, timeout=30)
+    track_out = res.get("track") or {
+        "index": track["index"],
+        "name": track["name"],
+        "type": track.get("type", ""),
+        "hasDrumPads": bool(res.get("device", {}).get("hasDrumPads", True)),
+    }
+    device = res.get("device") or {
+        "index": res.get("deviceIndex"),
+        "name": "Drum Machine",
+        "preset": "",
+        "hasDrumPads": True,
+        "position": None,
+    }
+    return bitwig_core.canonical_ok(
+        {
+            "track": track_out,
+            "device": device,
+            "position": res.get("position", pos),
+            "undoLabel": res.get("undoLabel"),
+        },
+        verification="verified" if device.get("index") is not None else "acknowledged",
+    )
+
+
 def inspect_drum_kit(track_name: str | None = None, track_index: int | None = None) -> str:
     track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
     kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
@@ -340,6 +397,9 @@ def set_drum_params(
     solo: bool | None = None,
     volume: float | None = None,
     pan: float | None = None,
+    pad_label: str | None = None,
+    clear_pad_mutes: bool = False,
+    clear_pad_solos: bool = False,
     param_index: int | None = None,
     param_name: str | None = None,
     value: float | None = None,
@@ -354,8 +414,12 @@ def set_drum_params(
         raise BridgeError("pan must be -1..1.", 400, "bad_request")
     if value is not None and not (0 <= value <= 1):
         raise BridgeError("value must be normalized 0..1.", 400, "bad_request")
+    if pad_label is not None and (not isinstance(pad_label, str) or not pad_label.strip()):
+        raise BridgeError("pad_label must be a non-empty string.", 400, "bad_request")
+    if not isinstance(clear_pad_mutes, bool) or not isinstance(clear_pad_solos, bool):
+        raise BridgeError("clear_pad_mutes and clear_pad_solos must be booleans.", 400, "bad_request")
 
-    pad_touched = any(x is not None for x in (mute, solo, volume, pan))
+    pad_touched = any(x is not None for x in (mute, solo, volume, pan, pad_label))
     if pad_touched:
         key = pad_key
         if key is None and pad_name is not None:
@@ -376,6 +440,13 @@ def set_drum_params(
             body["volume"] = float(volume)
         if pan is not None:
             body["pan"] = float(pan)
+        if pad_label is not None:
+            body["padLabel"] = pad_label
+
+    if clear_pad_mutes:
+        body["clearPadMutes"] = True
+    if clear_pad_solos:
+        body["clearPadSolos"] = True
 
     p_index = param_index
     if p_index is None and param_name is not None:
@@ -413,9 +484,9 @@ def set_drum_params(
     if remote_touched and value is not None:
         body["value"] = float(value)
 
-    if not pad_touched and not remote_touched:
+    if not pad_touched and not remote_touched and not clear_pad_mutes and not clear_pad_solos:
         raise BridgeError(
-            "Nothing to change: provide pad mute/solo/volume/pan and/or param_index/param_name (optionally value).",
+            "Nothing to change: provide pad mute/solo/volume/pan/pad_label, clear_pad_mutes/clear_pad_solos, and/or param_index/param_name (optionally value).",
             400,
             "bad_request",
         )
@@ -429,6 +500,14 @@ def set_drum_params(
             f"solo={str(bool(pad.get('solo'))).lower()} volume={float(pad.get('volume', 0)):.3f} "
             f"{pad.get('volumeDisplayed', '')} pan={float(pad.get('pan', 0)):.3f} {pad.get('panDisplayed', '')}"
         )
+    cleared = res.get("cleared") or {}
+    if cleared.get("mutes") or cleared.get("solos"):
+        parts = []
+        if cleared.get("mutes"):
+            parts.append("mutes")
+        if cleared.get("solos"):
+            parts.append("solos")
+        lines.append("Cleared pad " + " and ".join(parts) + ".")
     remote = res.get("remote")
     if remote:
         prm = remote.get("param", remote)
