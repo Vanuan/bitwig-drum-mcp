@@ -66,7 +66,7 @@ Optional environment overrides (none are required for normal operation; `run.sh`
 | `server_status` | Canonical structured status envelope for `bitwig-mcp-core/v0` (wraps bridge health). |
 | `get_session` | Transport, tracks (Drum Machine flag, mute/solo/volume), scenes, occupied slots. |
 | `get_project` | Current opened project: `name`, `modified`, `projectBinding` (`file`/`untitled`/`ambiguous`/`unknown`), resolved `.bwproject` `path`, `projectDir`, `recordingsDir`, `samplesDir`, `managedSamplesDir` (with existence flags). Read-only. |
-| `list_audio_files(scope, pattern?, sort?, limit?, include_metadata?, subdir?, recursive?, extensions?)` | Read-only audio discovery under `project`/`recordings`/`samples`/`assets` (discovered Bitwig library/sound-content roots, plus optional `BITWIG_ASSET_ROOTS`). Returns `fileId` handles (`rec:`/`smp:`/`proj:`/`asset:`) accepted by DSP tools; header-only `soundfile.info` metadata; no full decode. |
+| `list_audio_files(scope, pattern?, sort?, limit?, include_metadata?, subdir?, recursive?, extensions?)` | Read-only audio discovery under `project`/`recordings`/`samples`/`assets` (discovered Bitwig library/sound-content roots including `installed-packages`, plus optional `BITWIG_ASSET_ROOTS`). Returns `fileId` handles (`rec:`/`smp:`/`proj:`/`asset:`) accepted by DSP tools; header-only `soundfile.info` metadata; no full decode. |
 | `list_tracks` | Canonical structured track list (index, name, type, Drum Machine flag, mute/solo/volume). |
 | `list_scenes` | Canonical structured scene list (index, name, occupation summary). |
 | `launch_clip` | Canonical structured Clip Launcher slot launch (`slot`, optional track selector). |
@@ -77,6 +77,7 @@ Optional environment overrides (none are required for normal operation; `run.sh`
 | `set_device_param(value, ...)` | Canonical normalized device parameter set with optional `expected_current` guard; resolves track/device/param before writing and reports `verified`/`acknowledged`. |
 | `assign_drum_machine(track_name?, track_index?, position="end", device_index?, device_name?)` | Insert a Drum Machine device on an Instrument track via `InsertionPoint.insertBitwigDevice(UUID)`. `position` is `end`, `start`, `before`, `after`, or `replace`; before/after/replace require `device_index` or `device_name`. Returns tracked device info with verified index/name/preset. The inserted device starts from the `init` preset (no populated pads); duplicate a populated kit track with `duplicate_track` if you need playable pads immediately. |
 | `inspect_drum_kit(track_name?, track_index?)` | Drum Machine device/preset, populated pads (`key == MIDI note`, name, mute, solo, volume, pan), remote-control page + parameters. |
+| `load_sample_to_pad(sample_path, track_name?, track_index?, pad_key?, pad_name?, overwrite=false, expected_name?)` | Load an audio file onto a Drum Machine pad via `DrumPad.insertionPoint().insertFile()`. With no pad selector picks the first free key (prefers 36..127). On an empty pad creates the pad + Sampler and names the pad after the sample; on an occupied pad replaces the existing sampler sample only with `overwrite=true` (`409 pad_occupied` otherwise). Returns verified pad/sample names and per-pad device readback. |
 | `set_drum_params(...)` | Pad `mute`/`solo`/`volume`/`pan`/`pad_label` (by `pad_key` or `pad_name`), `clear_pad_mutes`/`clear_pad_solos` (clear all pad mutes/solos), and/or remote control (`param_index`/`param_name`, `value` 0..1, optional `page_index`). |
 | `read_drum_pattern(slot, ...)` | ASCII grid with kit pad names (`X` accent, `x` hit, `o` medium, `g` ghost, `.` rest) + clip metadata; optional raw notes. |
 | `write_drum_pattern(slot, ...)` | Write `grid` (pad name -> step string) or `hits`. Step grid for exact steps; `.bwmcp` import automatically when `name`, `swing`, `humanize`, `timing_jitter_ms`, `velocity_jitter` set or `sync="import"`. `overwrite=false` default; snapshots first. |
@@ -126,6 +127,7 @@ Snapshots are skipped for non-drum tracks (audio clips cannot be reconstructed).
 | `push_drum_pattern_to_bitwig(pattern_id, slot, track_name?, pad_map?, quantize_ratio=1.0, step_beats=0.25, length_beats?, name?, overwrite=false, min_confidence=0.0)` | Maps classes to live kit pad names, emits `.bwmcp` notes, imports via `/v1/clip/import`. `quantize_ratio` 1 = hard grid, 0 = raw timing, in-between blends. Reports `patternBpm`, `projectBpm`, `tempoMismatch`, and `tempoWarning` when source BPM differs from live project tempo by >2 BPM. |
 | `analyze_audio(wav_path, run_stems=false, transcribe_midi=true, precise_beats=false, start_sec?, end_sec?)` | Levels, band profile, harmonic/percussive texture, key, tempo, optional Demucs stems/energy shares, Basic Pitch transcription (`.mid` + events JSON), heuristic instrument hints, optional beat_this beats. Percussive audio suppresses key (`key: null`, `rawKey` retained); harmonic-only tempo estimates are marked `advisory`. `start_sec`/`end_sec` slice the file before all analysis including Demucs and transcription; response reports `slice` and `analyzedFile`. |
 | `compare_tracks(ref_wav, target_wav)` | Tempo/key comparison, onset-envelope offset, per-band dB differences, masking hotspots. Includes `harmonicPercussive` per file, `tempo.refConfidence`/`targetConfidence`/`lowConfidence`, `projectBpm`, and key suppression for percussive sources. |
+| `search_samples(wav_path?, file_ref?, start_sec?, end_sec?, scopes?, name_contains?, path_contains?, max_duration_sec=4.0, min_duration_sec=0.02, limit=10, min_score=0.0, rebuild=false, max_files?)` | Fingerprint-based similarity search over `installed` Bitwig factory samples, `assets`, `project`, `samples`, or `all`. Returns ranked matches with score + breakdown (mel spectral shape, MFCC timbre, envelope shape, duration, decay). Fingerprints cached on disk by path+mtime+size; cold library scan is available through `start_job` as `search_samples`. |
 
 ### Launcher vs Arrangement
 
@@ -149,7 +151,7 @@ a cold `extract_drum_pattern(is_full_mix=true)` is ~40 s end-to-end. Use:
 
 - `start_job(operation, parameters)` → returns `{jobId, status: "pending", ...}` immediately.
   Whitelisted operations: `extract_drum_pattern`, `push_drum_pattern_to_bitwig`, `analyze_audio`,
-  `compare_tracks`, `print_slot_to_arrangement`.
+  `compare_tracks`, `search_samples`, `print_slot_to_arrangement`.
 - `get_job_status(job_id, wait_seconds=0)` → poll; optional blocking wait up to 60 s. Completed jobs
   include `result` (same payload as the synchronous tool); failures include `error`.
 

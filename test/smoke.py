@@ -123,7 +123,11 @@ async def run():
         env.pop(key, None)
     env["DRUMSMCP_WORK_DIR"] = str(WORK_ROOT)
     env["DRUMSMCP_DSP_WORK_DIR"] = str(WORK_ROOT)
-    env["BITWIG_ASSET_ROOTS"] = str(RUN_DIR)
+    from bitwig_core_mcp.paths import installed_package_roots
+
+    env["BITWIG_ASSET_ROOTS"] = os.pathsep.join(
+        [str(RUN_DIR)] + [str(p) for p in installed_package_roots()]
+    )
     params = StdioServerParameters(
         command=str(SERVER_DIR / "run.sh"),
         args=[],
@@ -175,6 +179,8 @@ async def run():
                     "assign_drum_machine",
                     "inspect_drum_kit",
                     "set_drum_params",
+                    "load_sample_to_pad",
+                    "search_samples",
                     "read_drum_pattern",
                     "write_drum_pattern",
                     "import_clip",
@@ -801,6 +807,94 @@ async def run():
                         (not res.isError) and "Drum Machine" in txt,
                         txt[:300],
                     )
+                    sample_path = None
+                    for root in installed_package_roots():
+                        for cand in root.rglob("*Clap*.wav"):
+                            if cand.is_file():
+                                sample_path = cand
+                                break
+                        if sample_path is not None:
+                            break
+                    if sample_path is not None:
+                        res, txt = await call(
+                            "search_samples",
+                            {
+                                "wav_path": str(sample_path),
+                                "scopes": ["installed"],
+                                "name_contains": "Clap",
+                                "limit": 3,
+                            },
+                        )
+                        data = json.loads(txt) if txt.startswith("{") else {}
+                        matches = data.get("matches") or []
+                        check(
+                            "search_samples",
+                            (not res.isError)
+                            and len(matches) > 0
+                            and float(matches[0].get("score", 0)) >= 0.99,
+                            txt[:500],
+                        )
+                        res, txt = await call(
+                            "load_sample_to_pad",
+                            {
+                                "track_index": scratch_idx,
+                                "sample_path": str(sample_path),
+                            },
+                        )
+                        data = json.loads(txt) if txt.startswith("{") else {}
+                        pdata = data.get("data", {})
+                        check(
+                            "load_sample_to_pad",
+                            (not res.isError)
+                            and data.get("ok") is True
+                            and data.get("verification") == "verified"
+                            and pdata.get("padCreated") is True
+                            and bool(pdata.get("sampleNameAfter")),
+                            txt[:600],
+                        )
+                        loaded_key = pdata.get("padKey")
+                        if loaded_key is not None:
+                            kit_loaded = bridge_request(
+                                "GET",
+                                "/v1/kit",
+                                query={"trackIndex": scratch_idx},
+                                timeout=20,
+                            )
+                            check(
+                                "loaded pad visible in kit",
+                                any(
+                                    int(p["key"]) == int(loaded_key)
+                                    for p in kit_loaded.get("pads", [])
+                                ),
+                                str(kit_loaded.get("pads"))[:300],
+                            )
+                            res, txt = await call(
+                                "load_sample_to_pad",
+                                {
+                                    "track_index": scratch_idx,
+                                    "pad_key": loaded_key,
+                                    "sample_path": str(sample_path),
+                                },
+                            )
+                            check(
+                                "load_sample_to_pad pad_occupied guard",
+                                res.isError is True and "pad_occupied" in txt,
+                                txt[:400],
+                            )
+                            res, txt = await call(
+                                "load_sample_to_pad",
+                                {
+                                    "track_index": scratch_idx,
+                                    "pad_key": loaded_key,
+                                    "sample_path": str(sample_path),
+                                    "overwrite": True,
+                                },
+                            )
+                            check(
+                                "load_sample_to_pad overwrite",
+                                (not res.isError) and "verified" in txt,
+                                txt[:400],
+                            )
 
                 dup = core_client.duplicate_track(track_index=TRACK_INDEX, name=copy_name)
                 copy_idx = dup.get("data", {}).get("track", {}).get("index")

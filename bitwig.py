@@ -378,6 +378,91 @@ def assign_drum_machine(
     )
 
 
+def load_sample_to_pad(
+    sample_path: str,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    overwrite: bool = False,
+    expected_name: str | None = None,
+) -> dict:
+    """Load an audio file onto a Drum Machine pad via DrumPad.insertionPoint().insertFile()."""
+    if sample_path is None or not str(sample_path).strip():
+        raise BridgeError("sample_path is required.", 400, "bad_request")
+    if pad_key is not None:
+        if (
+            isinstance(pad_key, bool)
+            or not isinstance(pad_key, int)
+            or pad_key < 0
+            or pad_key > 127
+        ):
+            raise BridgeError("pad_key must be an integer 0..127.", 400, "bad_request")
+    if pad_name is not None and not isinstance(pad_name, str):
+        raise BridgeError("pad_name must be a string.", 400, "bad_request")
+    if not isinstance(overwrite, bool):
+        raise BridgeError("overwrite must be a boolean.", 400, "bad_request")
+    if expected_name is not None and not isinstance(expected_name, str):
+        raise BridgeError("expected_name must be a string.", 400, "bad_request")
+
+    resolved_sample = resolve_audio_path(sample_path)
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
+    kit_pads = kit.get("pads") or []
+    used_keys = {int(p["key"]) for p in kit_pads if "key" in p}
+
+    if pad_key is None:
+        if pad_name is not None and pad_name.strip():
+            resolved_key = int(resolve_pad(kit_pads, pad_name)["key"])
+        else:
+            free_keys = [
+                k
+                for k in list(range(36, 128)) + list(range(0, 36))
+                if k not in used_keys
+            ]
+            if not free_keys:
+                raise BridgeError(
+                    "No free Drum Machine pad keys available.", 409, "no_free_pad"
+                )
+            resolved_key = free_keys[0]
+    else:
+        resolved_key = int(pad_key)
+
+    body: dict = {
+        "trackIndex": track["index"],
+        "padKey": resolved_key,
+        "samplePath": str(resolved_sample),
+        "overwrite": bool(overwrite),
+    }
+    if expected_name is not None:
+        body["expectedName"] = expected_name
+    res = bridge_request("POST", "/v1/track/drum-pad/sample", body=body, timeout=30)
+    verified = bool(res.get("verified", False))
+    return bitwig_core.canonical_ok(
+        {
+            "track": {
+                "index": track["index"],
+                "name": track["name"],
+                "type": track.get("type", ""),
+            },
+            "padKey": res.get("padKey", resolved_key),
+            "pad": res.get("pad"),
+            "samplePath": res.get("samplePath", str(resolved_sample)),
+            "oldPadName": res.get("nameBefore"),
+            "newPadName": res.get("nameAfter"),
+            "sampleNameBefore": res.get("sampleNameBefore"),
+            "sampleNameAfter": res.get("sampleNameAfter"),
+            "padCreated": (not bool(res.get("padExistedBefore"))) and bool(res.get("padExistsAfter")),
+            "overwrite": res.get("overwrite", overwrite),
+            "devicesBefore": res.get("devicesBefore"),
+            "devicesAfter": res.get("devicesAfter"),
+            "warnings": res.get("warnings") or [],
+            "undoLabel": res.get("undoLabel"),
+        },
+        verification="verified" if verified else "acknowledged",
+    )
+
+
 def inspect_drum_kit(track_name: str | None = None, track_index: int | None = None) -> str:
     track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
     kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)

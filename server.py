@@ -23,6 +23,7 @@ import analysis  # noqa: E402
 import bitwig  # noqa: E402
 import drums  # noqa: E402
 import jobs  # noqa: E402
+import samples  # noqa: E402
 from common import (  # noqa: E402
     BRIDGE_BASE,
     WORK_DIR,
@@ -417,6 +418,39 @@ def assign_drum_machine(
         position=position,
         device_index=device_index,
         device_name=device_name,
+    )
+
+
+@mcp.tool(
+    title="Load sample to Drum Machine pad",
+    description=(
+        "Load an audio file onto a Drum Machine pad using the public DrumPad.insertionPoint().insertFile "
+        "API. With pad_key/pad_name omitted, picks the first free pad key (prefers 36..127). "
+        "On an empty pad this creates the pad and a Sampler device and names the pad after the sample; "
+        "on an occupied pad it replaces the existing sampler sample only when overwrite=true "
+        "(otherwise 409 pad_occupied). The inserted sample path must be inside the configured "
+        "read roots (project samples/recordings, managed samples, or discovered Bitwig asset roots). "
+        "Returns padKey, before/after pad and sample names, created/replaced state, and verified readback."
+    ),
+)
+def load_sample_to_pad(
+    sample_path: str,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    overwrite: bool = False,
+    expected_name: str | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.load_sample_to_pad,
+        sample_path=sample_path,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+        pad_name=pad_name,
+        overwrite=overwrite,
+        expected_name=expected_name,
     )
 
 
@@ -940,6 +974,54 @@ def compare_tracks(
         raise ToolError(f"{type(e).__name__}: {e}")
 
 
+@mcp.tool(
+    title="Search similar samples by fingerprint",
+    description=(
+        "Fingerprint-based sample search over installed Bitwig factory samples and/or project/sample "
+        "roots. Give an isolated sound as wav_path or file_ref (optionally start_sec/end_sec to slice); "
+        "returns ranked similar samples with score + breakdown (mel spectral shape, MFCC timbre, "
+        "envelope shape, duration, decay). Scopes: installed, assets, project, samples, all. Defaults to "
+        "installed + project and skips files longer than max_duration_sec (4s) for one-shot matching. "
+        "Fingerprints are cached on disk by path+mtime+size; rebuild=true recomputes the scanned set. "
+        "Use the returned path/sample with load_sample_to_pad to assign it to a free kit pad."
+    ),
+)
+def search_samples(
+    wav_path: str | None = None,
+    file_ref: str | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    scopes: list[str] | None = None,
+    name_contains: str | None = None,
+    path_contains: str | None = None,
+    max_duration_sec: float = samples.DEFAULT_MAX_DURATION_SEC,
+    min_duration_sec: float = 0.02,
+    limit: int = 10,
+    min_score: float = 0.0,
+    rebuild: bool = False,
+    max_files: int | None = None,
+) -> str:
+    try:
+        result = samples.search_samples(
+            wav_path=wav_path,
+            file_ref=file_ref,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            scopes=scopes,
+            name_contains=name_contains,
+            path_contains=path_contains,
+            max_duration_sec=max_duration_sec,
+            min_duration_sec=min_duration_sec,
+            limit=limit,
+            min_score=min_score,
+            rebuild=rebuild,
+            max_files=max_files,
+        )
+        return _pretty(result)
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}")
+
+
 def _run_operation(operation: str, parameters: dict):
     """Whitelisted dispatch used by start_job (returns the result object)."""
     op = operation
@@ -951,6 +1033,8 @@ def _run_operation(operation: str, parameters: dict):
         return analysis.analyze_audio(**parameters)
     if op == "compare_tracks":
         return analysis.compare_tracks(**parameters)
+    if op == "search_samples":
+        return samples.search_samples(**parameters)
     if op == "print_slot_to_arrangement":
         return bitwig.print_slot_to_arrangement(**parameters)
     raise ValueError(f"Unsupported operation: {operation}")
@@ -961,9 +1045,9 @@ def _run_operation(operation: str, parameters: dict):
     description=(
         "Run a heavy DSP operation in a background thread and return a job_id immediately. Use for "
         "extract_drum_pattern (cold full-mix Demucs ~30 s for 30 s audio), analyze_audio "
-        "(run_stems=true), compare_tracks, push_drum_pattern_to_bitwig, or "
-        "print_slot_to_arrangement. Poll get_job_status until completed/error. parameters is a JSON "
-        "object matching that tool's arguments."
+        "(run_stems=true), compare_tracks, search_samples (cold sample-library fingerprint scan), "
+        "push_drum_pattern_to_bitwig, or print_slot_to_arrangement. Poll get_job_status until completed/error. "
+        "parameters is a JSON object matching that tool's arguments."
     ),
 )
 def start_job(
@@ -972,6 +1056,7 @@ def start_job(
         "push_drum_pattern_to_bitwig",
         "analyze_audio",
         "compare_tracks",
+        "search_samples",
         "print_slot_to_arrangement",
     ],
     parameters: dict | None = None,
