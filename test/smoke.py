@@ -141,6 +141,19 @@ async def run():
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
+            from bitwig_core_mcp import core as core_client
+            from bitwig_core_mcp.bridge import bridge_request
+
+            sess0 = bridge_request("GET", "/v1/session", timeout=15)
+            initial_flags = {
+                t.get("index"): {
+                    "name": t.get("name"),
+                    "mute": bool(t.get("mute")),
+                    "solo": bool(t.get("solo")),
+                    "armed": bool(t.get("armed")),
+                }
+                for t in sess0.get("tracks", [])
+            }
             tools = await session.list_tools()
             names = sorted(t.name for t in tools.tools)
             expected = sorted(
@@ -759,9 +772,6 @@ async def run():
                 check("delete_clip cleanup", (not res.isError) and data.get("deleted") is True, txt)
 
             # ---------------- assign drum machine + pad manipulation (scratch only) ----------------
-            from bitwig_core_mcp import core as core_client
-            from bitwig_core_mcp.bridge import bridge_request
-
             scratch_name = "Drum Smoke Track"
             copy_name = "Drum Smoke Kit Copy"
             try:
@@ -875,6 +885,39 @@ async def run():
                 res, txt = await call("delete_clip", {"track_index": TRACK_INDEX, "slot": SLOT})
                 data = json.loads(txt) if txt.startswith("{") else {}
                 check("push cleanup", (not res.isError) and data.get("deleted") is True, txt)
+
+            sess1 = bridge_request("GET", "/v1/session", timeout=15)
+            current_by_index = {t.get("index"): t for t in sess1.get("tracks", [])}
+            for idx, flags in sorted(initial_flags.items()):
+                cur = current_by_index.get(idx)
+                if cur is None or cur.get("name") != flags["name"]:
+                    continue
+                args = {"track_index": idx, "expected_name": flags["name"]}
+                changed = False
+                for key in ("mute", "solo", "armed"):
+                    if bool(cur.get(key)) != flags[key]:
+                        args[key] = flags[key]
+                        changed = True
+                if changed:
+                    try:
+                        core_client.set_track_state(**args)
+                    except Exception:
+                        pass
+            sess2 = bridge_request("GET", "/v1/session", timeout=15)
+            final_flags = {
+                t.get("index"): {
+                    "name": t.get("name"),
+                    "mute": bool(t.get("mute")),
+                    "solo": bool(t.get("solo")),
+                    "armed": bool(t.get("armed")),
+                }
+                for t in sess2.get("tracks", [])
+            }
+            check(
+                "track state restored after smoke",
+                final_flags == initial_flags,
+                f"initial={initial_flags} final={final_flags}",
+            )
 
     if failures:
         print("FAILURES:", failures)
