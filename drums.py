@@ -7,6 +7,7 @@ from pathlib import Path
 
 from bitwig_core_mcp.paths import atomic_write_json
 
+import bitwig
 from analysis import separate_stems, track_beats
 from common import (
     WORK_DIR,
@@ -896,6 +897,23 @@ def push_drum_pattern_to_bitwig(
         },
         timeout=35,
     )
+    try:
+        actual_name = res.get("name", clip_name)
+        actual_loop = float(res.get("loopLength", loop_beats) or loop_beats)
+        bitwig.record_clip_source(track["index"], int(slot), str(out_path), actual_name, actual_loop)
+        rb = bitwig.read_clip_notes(
+            slot, track_index=track["index"], use_canonical=False
+        )
+        bitwig.save_pattern_store(
+            track["index"],
+            int(slot),
+            clip_name=actual_name,
+            loop_length=actual_loop,
+            notes=notes,
+            grid_notes=rb["notes"],
+        )
+    except Exception:
+        bitwig.clear_pattern_store(track["index"], int(slot))
     mapping_used = {
         cls: {"key": pad["key"], "name": pad["name"]} for cls, pad in mapping.items()
     }

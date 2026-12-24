@@ -6,6 +6,8 @@ import json
 import shutil
 import sys
 import tempfile
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -20,9 +22,11 @@ from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 from bitwig_core_mcp.paths import PathResolutionError  # noqa: E402
 
 import analysis  # noqa: E402
+import beat_wave  # noqa: E402
 import bitwig  # noqa: E402
 import drums  # noqa: E402
 import jobs  # noqa: E402
+import pattern_edit  # noqa: E402
 import samples  # noqa: E402
 from common import (  # noqa: E402
     BRIDGE_BASE,
@@ -33,6 +37,8 @@ from common import (  # noqa: E402
     audio_root_source,
     list_audio_files as _list_audio_files,
     project_samples_dir,
+    resolve_audio_path,
+    resolve_output_path,
     samples_dir,
 )
 
@@ -79,6 +85,31 @@ def _canonical_tool(fn, *args, **kwargs) -> str:
             "message": f"{type(e).__name__}: {e}",
         }
         raise ToolError(json.dumps(payload, indent=2))
+
+
+def _guarded(fn, **kwargs) -> str:
+    """Run a local tool function and return pretty JSON or a structured ToolError."""
+    try:
+        return _pretty(fn(**kwargs))
+    except BridgeError as e:
+        payload = {
+            "ok": False,
+            "error": e.code or "internal_error",
+            "message": str(e),
+        }
+        raise ToolError(json.dumps(payload, indent=2))
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}")
+
+
+def _resolve_input_file(path_or_ref: str) -> Path:
+    try:
+        return resolve_audio_path(path_or_ref)
+    except Exception:
+        p = Path(str(path_or_ref)).expanduser()
+        if p.is_file():
+            return p
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1066,6 +1097,485 @@ def search_samples(
         return _pretty(result)
     except Exception as e:
         raise ToolError(f"{type(e).__name__}: {e}")
+
+
+@mcp.tool(
+    title="Analyze beat waveform (audio or screenshot)",
+    description=(
+        "Universal drum-sound analyzer. Input: a one-shot audio file (wav_path or file_ref, "
+        "optionally sliced with start_sec/duration_sec and onset_sec) or a waveform screenshot "
+        "(image_path, with ms_per_px or bpm + grid_beats and a visible grid). Returns onset, "
+        "peak position, duration, -20 dB decay, crest, 10 ms amplitude envelope bins, band "
+        "energy (sub/low/punch/woody/mid/high + broad bands), click metric, stereo attack/tail "
+        "stats, pitch trajectory (Hilbert instantaneous frequency fit f(t)=f_end+df*exp(-t/tau)), "
+        "and a synthesis recipe. Pitched sweeps yield kind='pitch_sweep_sine'; other sounds "
+        "yield kind='sample_profile' for fingerprint/sample retrieval."
+    ),
+)
+def analyze_beat_wave(
+    wav_path: str | None = None,
+    file_ref: str | None = None,
+    image_path: str | None = None,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+    onset_sec: float | None = None,
+    bin_ms: float = 10.0,
+    max_bins: int = 200,
+    max_file_sec: float = 2.0,
+    ms_per_px: float | None = None,
+    bpm: float | None = None,
+    grid_beats: float = 0.0625,
+    dark_threshold: int = 120,
+) -> str:
+    try:
+        if image_path:
+            if wav_path or file_ref:
+                raise ToolError("Provide image_path or wav_path/file_ref, not both.")
+            p = _resolve_input_file(image_path)
+            res = beat_wave.analyze_waveform_image(
+                p,
+                ms_per_px=ms_per_px,
+                bpm=bpm,
+                grid_beats=grid_beats,
+                dark_threshold=dark_threshold,
+                bin_ms=bin_ms,
+                max_bins=max_bins,
+            )
+        else:
+            ref = file_ref or wav_path
+            if not ref:
+                raise ToolError("Provide wav_path, file_ref or image_path.")
+            p = _resolve_input_file(ref)
+            res = beat_wave.analyze_audio_wave(
+                p,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                onset_sec=onset_sec,
+                bin_ms=bin_ms,
+                max_bins=max_bins,
+                max_file_sec=max_file_sec,
+            )
+        return _pretty(res)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}")
+
+
+@mcp.tool(
+    title="Synthesize pitch-swept drum waveform",
+    description=(
+        "Synthesize a pitch-swept drum waveform from a recipe (analyze_beat_wave) or explicit "
+        "parameters and write a 48 kHz PCM_24 WAV. All parameters are exposed: f_start_hz, "
+        "f_end_hz, pitch_tau_ms or explicit pitch_points [[t_sec,hz],...], duration_sec, "
+        "envelope_bins + envelope_bin_ms or envelope_points [[t_sec,amp],...], click_amp/hp/lp/"
+        "tau/start, rms50, peak_max, fade_out_ms, edge_fade_ms, seed. Re-analyzes the written "
+        "file. With load_to_pad=true loads it onto a Drum Machine pad (overwrite_pad required "
+        "for occupied pads) and retries until verified. Default output is the project's managed "
+        "samples dir."
+    ),
+)
+def synthesize_beat_wave(
+    recipe: dict | None = None,
+    f_start_hz: float | None = None,
+    f_end_hz: float | None = None,
+    pitch_tau_ms: float | None = None,
+    pitch_points: list[list[float]] | None = None,
+    duration_sec: float | None = None,
+    envelope_points: list[list[float]] | None = None,
+    envelope_bins: list[float] | None = None,
+    envelope_bin_ms: float | None = None,
+    click_amp: float | None = None,
+    click_hp_hz: float | None = None,
+    click_lp_hz: float | None = None,
+    click_tau_ms: float | None = None,
+    click_start_ms: float | None = None,
+    seed: int = 11,
+    rms50: float | None = None,
+    peak_max: float = 0.85,
+    fade_out_ms: float | None = None,
+    edge_fade_ms: float = 4.0,
+    output_path: str | None = None,
+    name: str | None = None,
+    load_to_pad: bool = False,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    overwrite_pad: bool = False,
+) -> str:
+    try:
+        audio, info = beat_wave.synthesize_beat_wave(
+            recipe=recipe,
+            f_start_hz=f_start_hz,
+            f_end_hz=f_end_hz,
+            pitch_tau_ms=pitch_tau_ms,
+            pitch_points=pitch_points,
+            duration_sec=duration_sec,
+            envelope_points=envelope_points,
+            envelope_bins=envelope_bins,
+            envelope_bin_ms=envelope_bin_ms,
+            click_amp=click_amp,
+            click_hp_hz=click_hp_hz,
+            click_lp_hz=click_lp_hz,
+            click_tau_ms=click_tau_ms,
+            click_start_ms=click_start_ms,
+            seed=int(seed),
+            rms50=rms50,
+            peak_max=float(peak_max),
+            fade_out_ms=fade_out_ms,
+            edge_fade_ms=float(edge_fade_ms),
+        )
+        sdir = samples_dir()
+        if output_path:
+            out = resolve_output_path(output_path, persistent=True, default_root=sdir)
+        else:
+            base = name or f"beat-wave-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            if not base.lower().endswith(".wav"):
+                base += ".wav"
+            out = resolve_output_path(base, persistent=True, default_root=sdir)
+        p = beat_wave.write_wave(out, audio)
+        result = {
+            "ok": True,
+            "file": str(p),
+            "info": info,
+            "analysis": beat_wave.analyze_audio_wave(p, duration_sec=info.get("duration_sec")),
+        }
+        if load_to_pad:
+            load_res = None
+            last_err = None
+            for _ in range(5):
+                try:
+                    lr = bitwig.load_sample_to_pad(
+                        sample_path=str(p),
+                        track_name=track_name,
+                        track_index=track_index,
+                        pad_key=pad_key,
+                        pad_name=pad_name,
+                        overwrite=bool(overwrite_pad),
+                    )
+                    load_res = lr
+                    if isinstance(lr, dict) and lr.get("verification") == "verified":
+                        break
+                except Exception as e:
+                    last_err = e
+                time.sleep(0.35)
+            result["padLoad"] = load_res
+            if load_res is None and last_err is not None:
+                result["padLoadError"] = f"{type(last_err).__name__}: {last_err}"
+        return _pretty(result)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}")
+
+
+@mcp.tool(
+    title="Read full-resolution clip notes",
+    description=(
+        "Read every note in a Clip Launcher slot across the entire loop at fine resolution "
+        "(default 0.0625 beats). Returns notes with key, startBeats, durationBeats, normalized "
+        "velocity + velocity127, chance, muted, channel, plus clip metadata. If a canonical "
+        "micro-timing sidecar matches the live clip's grid fingerprint, exact stored timing is "
+        "returned (source='canonical'); otherwise the grid read is returned (source='grid')."
+    ),
+)
+def read_clip_notes(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    key_min: int | None = None,
+    key_max: int | None = None,
+    step_size: float = 0.0625,
+) -> str:
+    return _guarded(
+        bitwig.read_clip_notes,
+        slot=slot,
+        track_name=track_name,
+        track_index=track_index,
+        key_min=key_min,
+        key_max=key_max,
+        step_size=step_size,
+    )
+
+
+@mcp.tool(
+    title="Adjust drum pattern timing/velocity/duration",
+    description=(
+        "Transform a pattern clip's notes: quantize (grid + strength), timing offset (beats/ms), "
+        "swing, humanize (ms/velocity), velocity scale/offset/gamma, duration scale/offset/fixed, "
+        "and per-pad overrides by pad key or kit pad name (e.g. {'acoustic-snare': "
+        "{'timing_offset_ms': 6, 'quantize_grid_beats': 0}}). Order per note: quantize -> "
+        "offset -> swing -> humanize -> velocity -> duration. dry_run=true returns the plan "
+        "without writing. Writes via .bwmcp import (micro-timing preserved, snapshot saved, "
+        "Bitwig Undo applies)."
+    ),
+)
+def adjust_drum_pattern(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    name: str | None = None,
+    timing_offset_ms: float = 0.0,
+    timing_offset_beats: float = 0.0,
+    quantize_grid_beats: float | None = None,
+    quantize_strength: float = 1.0,
+    swing: float = 0.0,
+    swing_grid_beats: float = 0.25,
+    humanize_ms: float = 0.0,
+    humanize_velocity: float = 0.0,
+    velocity_scale: float = 1.0,
+    velocity_offset: float = 0.0,
+    velocity_gamma: float = 1.0,
+    duration_scale: float = 1.0,
+    duration_beats: float | None = None,
+    duration_offset_beats: float = 0.0,
+    per_pad: dict | None = None,
+    length_beats: float | None = None,
+    seed: int | None = None,
+    dry_run: bool = False,
+    verify: bool = True,
+    max_report: int = 20,
+) -> str:
+    return _guarded(
+        pattern_edit.adjust_drum_pattern,
+        slot=slot,
+        track_name=track_name,
+        track_index=track_index,
+        name=name,
+        timing_offset_ms=timing_offset_ms,
+        timing_offset_beats=timing_offset_beats,
+        quantize_grid_beats=quantize_grid_beats,
+        quantize_strength=quantize_strength,
+        swing=swing,
+        swing_grid_beats=swing_grid_beats,
+        humanize_ms=humanize_ms,
+        humanize_velocity=humanize_velocity,
+        velocity_scale=velocity_scale,
+        velocity_offset=velocity_offset,
+        velocity_gamma=velocity_gamma,
+        duration_scale=duration_scale,
+        duration_beats=duration_beats,
+        duration_offset_beats=duration_offset_beats,
+        per_pad=per_pad,
+        length_beats=length_beats,
+        seed=seed,
+        dry_run=dry_run,
+        verify=verify,
+        max_report=max_report,
+    )
+
+
+@mcp.tool(
+    title="Edit individual clip notes",
+    description=(
+        "Fine-grained note edits: edits (match by key/pad_name + startBeats within tolerance, "
+        "then set/delete), add_notes, delete_notes. Supports {'match':{...},'set':{...}} or flat "
+        "form (key/pad_name, startBeats, toleranceBeats, newStartBeats, newVelocity, "
+        "newDurationBeats, newKey). Writes via .bwmcp import (micro-timing preserved, snapshot "
+        "saved, Bitwig Undo applies); dry_run=true plans only."
+    ),
+)
+def edit_clip_notes(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    edits: list[dict] | None = None,
+    add_notes: list[dict] | None = None,
+    delete_notes: list[dict] | None = None,
+    name: str | None = None,
+    length_beats: float | None = None,
+    dry_run: bool = False,
+    verify: bool = True,
+    max_report: int = 20,
+) -> str:
+    return _guarded(
+        pattern_edit.edit_clip_notes,
+        slot=slot,
+        track_name=track_name,
+        track_index=track_index,
+        edits=edits,
+        add_notes=add_notes,
+        delete_notes=delete_notes,
+        name=name,
+        length_beats=length_beats,
+        dry_run=dry_run,
+        verify=verify,
+        max_report=max_report,
+    )
+
+
+@mcp.tool(
+    title="List native Bitwig devices",
+    description=(
+        "List installed Bitwig native devices with their insertion UUIDs (parsed from the "
+        "Bitwig device index). Filter with query (e.g. 'kick', 'polymer', 'grid', 'sampler'). "
+        "Use a returned name or UUID with insert_pad_device."
+    ),
+)
+def list_native_devices(query: str | None = None, limit: int = 500) -> str:
+    return _guarded(bitwig.list_native_devices, query=query, limit=limit)
+
+
+@mcp.tool(
+    title="Insert native Bitwig device on pad",
+    description=(
+        "Insert a native Bitwig device (by name, e.g. 'E-Kick', 'Polymer', 'Poly Grid', or "
+        "UUID) onto a Drum Machine pad via DrumPad.insertionPoint().insertBitwigDevice(). "
+        "With pad_key/pad_name omitted picks the first free pad key. Bitwig's pad insertion "
+        "point replaces the pad's current device; clear_pad=true deletes existing pad "
+        "devices first. Returns before/after pad devices and verified readback. "
+        "Use inspect_pad_params/set_pad_param afterwards to read/tune device pages."
+    ),
+)
+def insert_pad_device(
+    device: str,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    clear_pad: bool = False,
+    expected_name: str | None = None,
+) -> str:
+    return _guarded(
+        bitwig.insert_pad_device,
+        device=device,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+        pad_name=pad_name,
+        clear_pad=clear_pad,
+        expected_name=expected_name,
+    )
+
+
+@mcp.tool(
+    title="Delete pad device",
+    description=(
+        "Delete a device from a Drum Machine pad's device chain (device_index 0..3) and "
+        "return verified before/after pad device readback."
+    ),
+)
+def delete_pad_device(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    device_index: int = 0,
+) -> str:
+    return _guarded(
+        bitwig.delete_pad_device,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+        pad_name=pad_name,
+        device_index=device_index,
+    )
+
+
+@mcp.tool(
+    title="Inspect pad device parameters",
+    description=(
+        "List a Drum Machine pad's devices and the selected device's remote-control pages/"
+        "parameters. Works for the pad Sampler (Overview: Filter Freq/Reso, Vel Sens, Gain, "
+        "Pan, Output; Perform: Speed, Pitch, Start Pos, Loop/Start/Len; Amp EG: Attack, Decay, "
+        "Sustain, Release, Hold; Vibrato) and native instruments such as E-Kick (Kick: Osc "
+        "Decay, Tuning, Tone, Amount, Decay, Shape, Vel Sens, Output) or Polymer. "
+        "With page_index omitted every page is read and the original page is restored; "
+        "provide page_index to inspect only that page."
+    ),
+)
+def inspect_pad_params(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    page_index: int | None = None,
+    device_index: int = 0,
+) -> str:
+    return _guarded(
+        bitwig.inspect_pad_params,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+        pad_name=pad_name,
+        page_index=page_index,
+        device_index=device_index,
+    )
+
+
+@mcp.tool(
+    title="Set pad Sampler parameter",
+    description=(
+        "Set a normalized (0..1) parameter on a pad's Sampler remote-control page by "
+        "param_name or param_index, optionally selecting page_index (0=Overview, 1=Perform, "
+        "2=Amp EG, 3=Vibrato). Returns before/after, displayed value, and verified readback; "
+        "expected_current guards against stale targets."
+    ),
+)
+def set_pad_param(
+    value: float,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    device_index: int = 0,
+    page_index: int | None = None,
+    param_index: int | None = None,
+    param_name: str | None = None,
+    expected_current: float | None = None,
+) -> str:
+    return _guarded(
+        bitwig.set_pad_param,
+        value=value,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+        pad_name=pad_name,
+        device_index=device_index,
+        page_index=page_index,
+        param_index=param_index,
+        param_name=param_name,
+        expected_current=expected_current,
+    )
+
+
+@mcp.tool(
+    title="Read/update clip container, shuffle and accent",
+    description=(
+        "Read a Clip Launcher clip's loop bounds, name, shuffle (bool) and accent (0..1) when "
+        "called with no update fields. Provide any of loop_enabled, loop_start_beats, "
+        "loop_length_beats, play_start_beats, play_stop_beats, name, shuffle, accent to update "
+        "and receive verified readback with warnings."
+    ),
+)
+def clip_properties(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    loop_enabled: bool | None = None,
+    loop_start_beats: float | None = None,
+    loop_length_beats: float | None = None,
+    play_start_beats: float | None = None,
+    play_stop_beats: float | None = None,
+    name: str | None = None,
+    shuffle: bool | None = None,
+    accent: float | None = None,
+) -> str:
+    return _guarded(
+        bitwig.clip_properties,
+        slot=slot,
+        track_name=track_name,
+        track_index=track_index,
+        loop_enabled=loop_enabled,
+        loop_start_beats=loop_start_beats,
+        loop_length_beats=loop_length_beats,
+        play_start_beats=play_start_beats,
+        play_stop_beats=play_stop_beats,
+        name=name,
+        shuffle=shuffle,
+        accent=accent,
+    )
 
 
 def _run_operation(operation: str, parameters: dict):

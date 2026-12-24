@@ -8,6 +8,7 @@ ASCII pattern I/O, .bwmcp generation for micro-timed patterns, and MCP-side snap
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 import random
@@ -28,10 +29,13 @@ STATE_DIR = Path(
 ).expanduser()
 SNAPSHOT_DIR = STATE_DIR / "snapshots"
 GENERATED_DIR = STATE_DIR / "generated"
+PATTERNS_DIR = STATE_DIR / "patterns"
 SOURCES_FILE = STATE_DIR / "clip-sources.json"
 
-SNAPSHOT_STEP_SIZE = 0.0625  # 1/64 beat; 1024 steps cover 16 bars at 4/4
-MAX_SNAPSHOT_STEPS = 1024
+SNAPSHOT_STEP_SIZE = 0.0625  # 1/64 beat; 8192 steps cover 512 beats at 4/4
+MAX_SNAPSHOT_STEPS = 8192
+GRID_CANONICAL_STEP = 0.0625
+MAX_GRID_STEPS = 8192
 
 
 # ---------------------------------------------------------------------------
@@ -54,6 +58,7 @@ def _slug(text: str) -> str:
 def _ensure_dirs() -> None:
     SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    PATTERNS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _read_sources() -> dict:
@@ -604,8 +609,290 @@ def set_drum_params(
 
 
 # ---------------------------------------------------------------------------
-# Grid I/O + ASCII helpers
+# Per-pad Sampler parameters + clip groove/container properties
 # ---------------------------------------------------------------------------
+
+
+def _resolve_pad_key(track: dict, pad_key: int | None = None, pad_name: str | None = None) -> int:
+    if pad_key is not None:
+        if isinstance(pad_key, bool) or not isinstance(pad_key, int) or not (0 <= pad_key <= 127):
+            raise BridgeError("pad_key must be an integer 0..127.", 400, "bad_request")
+        return int(pad_key)
+    if pad_name is None or not str(pad_name).strip():
+        raise BridgeError("pad_key or pad_name is required.", 400, "bad_request")
+    kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
+    return int(resolve_pad(kit.get("pads", []), pad_name)["key"])
+
+
+def inspect_pad_params(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    page_index: int | None = None,
+    device_index: int = 0,
+) -> dict:
+    """List a Drum Machine pad's device remote-control pages/parameters."""
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    key = _resolve_pad_key(track, pad_key, pad_name)
+    all_res = bridge_request(
+        "GET",
+        "/v1/pad/params",
+        query={"trackIndex": track["index"], "padKey": key},
+        timeout=30,
+    )
+    devices_summary = [
+        {
+            "index": int(d.get("index", -1)),
+            "name": d.get("name", ""),
+            "sampleName": d.get("sampleName", ""),
+            "hasRemoteControls": bool(d.get("remoteControls")),
+        }
+        for d in (all_res.get("devices") or [])
+    ]
+    if not any(int(d["index"]) == int(device_index) for d in devices_summary):
+        avail = ", ".join(f"{d['index']}:{d['name']}" for d in devices_summary) or "none"
+        raise BridgeError(
+            f"Pad {key} on \"{track['name']}\" has no device at index {device_index}. "
+            f"Available pad devices: {avail}.",
+            404,
+            "pad_device_not_supported",
+        )
+    base_query = {"trackIndex": track["index"], "padKey": key, "deviceIndex": int(device_index)}
+    first = bridge_request("GET", "/v1/pad/params", query=base_query, timeout=30)
+    devices = first.get("devices") or []
+    dev = next((d for d in devices if int(d.get("index", -1)) == int(device_index)), None)
+    if dev is None:
+        raise BridgeError(
+            f"Pad {key} on \"{track['name']}\" has no device at index {device_index}.",
+            404,
+            "pad_device_not_supported",
+        )
+    rc = dev.get("remoteControls") or {}
+    if not rc:
+        raise BridgeError(
+            f"Pad {key} device {device_index} ({dev.get('name', '?')}) exposes no remote-control pages "
+            "through the bridge (only the first pad device is exposed).",
+            404,
+            "pad_device_not_supported",
+        )
+    page_names = [str(x) for x in (rc.get("pageNames") or [])]
+    page_count = max(1, int(rc.get("pageCount") or 1))
+    original_page = int(rc.get("selectedPageIndex")) if rc.get("selectedPageIndex") is not None else 0
+    pages_to_read = [int(page_index)] if page_index is not None else list(range(page_count))
+    for p in pages_to_read:
+        if p < 0 or p >= page_count:
+            raise BridgeError(f"page_index must be 0..{page_count - 1}.", 400, "bad_request")
+    pages: list[dict] = []
+    try:
+        for p in pages_to_read:
+            if p == original_page:
+                res = first
+            else:
+                res = bridge_request(
+                    "GET",
+                    "/v1/pad/params",
+                    query={**base_query, "pageIndex": p},
+                    timeout=30,
+                )
+            dev_p = next((d for d in (res.get("devices") or []) if int(d.get("index", -1)) == int(device_index)), dev)
+            rc_p = dev_p.get("remoteControls") or {}
+            sel = rc_p.get("selectedPageIndex")
+            pname = ""
+            if page_names and sel is not None and 0 <= int(sel) < len(page_names):
+                pname = page_names[int(sel)]
+            pages.append(
+                {
+                    "pageIndex": int(sel) if sel is not None else p,
+                    "pageName": pname,
+                    "parameters": rc_p.get("parameters") or [],
+                }
+            )
+    finally:
+        if pages_to_read and original_page not in pages_to_read:
+            try:
+                bridge_request(
+                    "GET",
+                    "/v1/pad/params",
+                    query={**base_query, "pageIndex": original_page},
+                    timeout=30,
+                )
+            except Exception:
+                pass
+    return {
+        "ok": True,
+        "track": {"index": track["index"], "name": track["name"]},
+        "padKey": key,
+        "pad": first.get("pad"),
+        "deviceIndex": int(device_index),
+        "deviceName": dev.get("name"),
+        "sampleName": dev.get("sampleName"),
+        "devices": devices_summary,
+        "pageNames": page_names,
+        "pageCount": page_count,
+        "selectedPageIndex": original_page,
+        "pages": pages,
+    }
+
+
+def set_pad_param(
+    value: float,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    device_index: int = 0,
+    page_index: int | None = None,
+    param_index: int | None = None,
+    param_name: str | None = None,
+    expected_current: float | None = None,
+) -> dict:
+    """Set a normalized parameter on a pad's Sampler device remote-control page."""
+    if param_index is None and not param_name:
+        raise BridgeError("param_index or param_name is required.", 400, "bad_request")
+    if param_index is not None and not (0 <= int(param_index) <= 63):
+        raise BridgeError("param_index must be 0..63.", 400, "bad_request")
+    if value is None or not (0.0 <= float(value) <= 1.0):
+        raise BridgeError("value must be normalized 0..1.", 400, "bad_request")
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    key = _resolve_pad_key(track, pad_key, pad_name)
+    body: dict = {
+        "trackIndex": track["index"],
+        "padKey": key,
+        "deviceIndex": int(device_index),
+        "value": float(value),
+    }
+    if page_index is not None:
+        body["pageIndex"] = int(page_index)
+    if param_index is not None:
+        body["paramIndex"] = int(param_index)
+    else:
+        body["paramName"] = str(param_name)
+    if expected_current is not None:
+        body["expectedCurrent"] = float(expected_current)
+    return bridge_request("POST", "/v1/pad/params", body=body, timeout=30)
+
+
+def list_native_devices(query: str | None = None, limit: int = 500) -> dict:
+    """List installed Bitwig native devices and their insertion UUIDs."""
+    import native_devices
+
+    return native_devices.list_native_devices(query=query, limit=limit)
+
+
+def insert_pad_device(
+    device: str,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    clear_pad: bool = False,
+    expected_name: str | None = None,
+) -> dict:
+    """Insert a native Bitwig device (by name or UUID) onto a Drum Machine pad.
+
+    With pad_key/pad_name omitted, picks the first free pad key (prefers 36..127).
+    Bitwig's DrumPad insertion point replaces the pad's current device; set
+    clear_pad=true to remove existing pad devices first.
+    """
+    import native_devices
+
+    try:
+        info = native_devices.resolve_native_device(device)
+    except ValueError as e:
+        raise BridgeError(str(e), 404, "device_not_found")
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    if pad_key is None and not pad_name:
+        try:
+            kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
+            used = {int(p["key"]) for p in kit.get("pads", []) if "key" in p}
+        except Exception:
+            used = set()
+        free = [k for k in list(range(36, 128)) + list(range(0, 36)) if k not in used]
+        if not free:
+            raise BridgeError("No free Drum Machine pad keys available.", 409, "no_free_pad")
+        pad_key = free[0]
+    key = _resolve_pad_key(track, pad_key, pad_name)
+    body: dict = {
+        "trackIndex": track["index"],
+        "padKey": key,
+        "deviceUuid": info["uuid"],
+        "clearPad": bool(clear_pad),
+    }
+    if expected_name is not None:
+        body["expectedName"] = expected_name
+    res = bridge_request("POST", "/v1/track/drum-pad/device", body=body, timeout=30)
+    out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+    out["device"] = info
+    return out
+
+
+def delete_pad_device(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    pad_name: str | None = None,
+    device_index: int = 0,
+) -> dict:
+    """Delete a device from a Drum Machine pad's device chain."""
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    key = _resolve_pad_key(track, pad_key, pad_name)
+    body = {
+        "trackIndex": track["index"],
+        "padKey": key,
+        "delete": True,
+        "deviceIndex": int(device_index),
+    }
+    return bridge_request("POST", "/v1/track/drum-pad/device", body=body, timeout=30)
+
+
+def clip_properties(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    loop_enabled: bool | None = None,
+    loop_start_beats: float | None = None,
+    loop_length_beats: float | None = None,
+    play_start_beats: float | None = None,
+    play_stop_beats: float | None = None,
+    name: str | None = None,
+    shuffle: bool | None = None,
+    accent: float | None = None,
+) -> dict:
+    """Read (no fields) or update Clip Launcher clip loop/name/shuffle/accent."""
+    track, _ = resolve_track(track_name, track_index)
+    body: dict = {"trackIndex": track["index"], "slot": int(slot)}
+    mapping = {
+        "loopEnabled": loop_enabled,
+        "loopStart": loop_start_beats,
+        "loopLength": loop_length_beats,
+        "playStart": play_start_beats,
+        "playStop": play_stop_beats,
+        "name": name,
+        "shuffle": shuffle,
+        "accent": accent,
+    }
+    for k, v in mapping.items():
+        if v is not None:
+            body[k] = v
+    if accent is not None and not (0.0 <= float(accent) <= 1.0):
+        raise BridgeError("accent must be 0..1.", 400, "bad_request")
+    if len(body) == 2:
+        return bridge_request(
+            "GET",
+            "/v1/clip/properties",
+            query={"trackIndex": track["index"], "slot": int(slot)},
+            timeout=20,
+        )
+    res = bridge_request("POST", "/v1/clip/properties", body=body, timeout=25)
+    if isinstance(res, dict) and res.get("ok"):
+        _update_pattern_store_meta(
+            track["index"],
+            int(slot),
+            clip_name=res.get("name") if name is not None else None,
+            loop_length=float(res["loopLength"]) if loop_length_beats is not None and res.get("loopLength") is not None else None,
+        )
+    return res
 
 def velocity_from_char(ch: str) -> float | None:
     if ch in ".-_ ":
@@ -813,6 +1100,475 @@ def read_drum_pattern(
 
 
 # ---------------------------------------------------------------------------
+# Full-resolution note read + canonical micro-timing store
+# ---------------------------------------------------------------------------
+
+
+def _kit_key_bounds(track: dict) -> tuple[int, int]:
+    try:
+        kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
+        keys = sorted(int(p["key"]) for p in kit.get("pads", []) if "key" in p)
+        if keys:
+            return keys[0], keys[-1]
+    except Exception:
+        pass
+    return 0, 127
+
+
+def _pattern_store_path(track_index: int, slot: int) -> Path:
+    return PATTERNS_DIR / f"{int(track_index)}-{int(slot)}.json"
+
+
+def load_pattern_store(track_index: int, slot: int) -> dict | None:
+    try:
+        return json.loads(_pattern_store_path(track_index, slot).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def grid_signature(notes: list[dict], step: float = GRID_CANONICAL_STEP) -> str:
+    sig = []
+    for n in notes:
+        x = int(round(float(n.get("startBeats", 0.0)) / step))
+        vid = int(round(float(n.get("velocity", 0.0) or 0.0) * 127.0))
+        dur = round(float(n.get("durationBeats", 0.0) or 0.0), 4)
+        sig.append((x, int(n.get("key", 0)), vid, dur))
+    sig.sort()
+    return hashlib.sha1(json.dumps(sig, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def save_pattern_store(
+    track_index: int,
+    slot: int,
+    *,
+    clip_name: str,
+    loop_length: float,
+    notes: list[dict],
+    grid_notes: list[dict],
+    grid_step: float = GRID_CANONICAL_STEP,
+) -> None:
+    _ensure_dirs()
+    payload = {
+        "schemaVersion": 1,
+        "trackIndex": int(track_index),
+        "slot": int(slot),
+        "clipName": clip_name or "",
+        "loopLength": float(loop_length or 0.0),
+        "gridStep": float(grid_step),
+        "gridSignature": grid_signature(grid_notes, grid_step),
+        "noteCount": len(notes),
+        "notes": notes,
+        "savedAt": _now_iso(),
+    }
+    atomic_write_json(_pattern_store_path(track_index, slot), payload, overwrite=True)
+
+
+def clear_pattern_store(track_index: int, slot: int) -> None:
+    p = _pattern_store_path(track_index, slot)
+    if p.exists():
+        try:
+            p.unlink()
+        except Exception:
+            pass
+
+
+def _update_pattern_store_meta(
+    track_index: int,
+    slot: int,
+    *,
+    clip_name: str | None = None,
+    loop_length: float | None = None,
+) -> None:
+    store = load_pattern_store(track_index, slot)
+    if not store:
+        return
+    if clip_name is not None:
+        store["clipName"] = clip_name
+    if loop_length is not None:
+        store["loopLength"] = float(loop_length)
+    try:
+        _ensure_dirs()
+        atomic_write_json(_pattern_store_path(track_index, slot), store, overwrite=True)
+    except Exception:
+        pass
+
+
+def read_clip_notes(
+    slot: int,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    key_min: int | None = None,
+    key_max: int | None = None,
+    step_size: float = GRID_CANONICAL_STEP,
+    use_canonical: bool = True,
+) -> dict:
+    """Read all notes in a Clip Launcher slot (full loop, fine step grid).
+
+    When the canonical micro-timing sidecar matches the live grid fingerprint, its
+    exact start/velocity/duration values are returned (preserving sub-step timing
+    written via .bwmcp). Otherwise the grid read is authoritative and a warning is
+    included.
+    """
+    track, _ = resolve_track(track_name, track_index)
+    if not (step_size > 0):
+        raise BridgeError("step_size must be > 0.", 400, "bad_request")
+    kmin_fallback, kmax_fallback = _kit_key_bounds(track)
+    if key_min is None:
+        key_min = kmin_fallback
+    if key_max is None:
+        key_max = kmax_fallback
+    if key_min < 0 or key_max > 127 or key_max < key_min:
+        raise BridgeError("key range must be 0..127 with key_max >= key_min.", 400, "bad_request")
+    probe = _probe_clip(track["index"], slot, step_size)
+    if not probe.get("exists"):
+        raise BridgeError(f'Slot {slot} on "{track["name"]}" has no clip.', 404, "no_clip")
+    loop_length = float(probe.get("loopLength", 4.0) or 4.0)
+    steps = max(1, int(math.ceil(loop_length / step_size)))
+    if steps > MAX_GRID_STEPS:
+        raise BridgeError(
+            f"Clip loop length {loop_length} at step_size {step_size} needs {steps} steps "
+            f"(max {MAX_GRID_STEPS}); use a larger step_size.",
+            400,
+            "too_many_steps",
+        )
+    info = bridge_request(
+        "GET",
+        "/v1/clip/grid",
+        query={
+            "trackIndex": track["index"],
+            "slot": int(slot),
+            "stepSize": float(step_size),
+            "steps": int(steps),
+            "keyMin": int(key_min),
+            "keyMax": int(key_max),
+        },
+        timeout=120,
+    )
+    grid_notes: list[dict] = []
+    for n in info.get("notes", []):
+        x = int(n.get("x", 0))
+        y = int(n.get("y", 0))
+        vel = float(n.get("velocity", 0.8) or 0.0)
+        if vel > 1.0:
+            vel = vel / 127.0
+        vel = max(0.0, min(1.0, vel))
+        dur = float(n.get("duration", 0.0) or 0.0)
+        if dur <= 0:
+            dur = step_size
+        grid_notes.append(
+            {
+                "key": y,
+                "startBeats": round(x * step_size, 6),
+                "durationBeats": round(dur, 6),
+                "velocity": round(vel, 6),
+                "velocity127": int(max(1, min(127, round(vel * 127.0)))),
+                "chance": n.get("chance"),
+                "muted": bool(n.get("muted")),
+                "channel": int(n.get("channel", 0) or 0),
+            }
+        )
+    grid_notes.sort(key=lambda n: (n["startBeats"], n["key"]))
+    clip = {
+        "name": info.get("name") or "",
+        "loopStart": info.get("loopStart"),
+        "loopLength": info.get("loopLength", loop_length),
+        "playStart": info.get("playStart"),
+        "playStop": info.get("playStop"),
+        "loopEnabled": info.get("loopEnabled"),
+    }
+    notes = grid_notes
+    source = "grid"
+    warning = None
+    if use_canonical and abs(float(step_size) - GRID_CANONICAL_STEP) < 1e-9:
+        store = load_pattern_store(track["index"], slot)
+        if store:
+            same_clip = ((store.get("clipName") or "") == (clip["name"] or "")) and abs(
+                float(store.get("loopLength", 0.0) or 0.0) - loop_length
+            ) < 1e-6
+            if same_clip and store.get("gridSignature") == grid_signature(grid_notes, step_size):
+                stored_notes = store.get("notes") or []
+                if stored_notes:
+                    enriched = []
+                    for n in stored_notes:
+                        vel = float(n.get("velocity", 0.8) or 0.0)
+                        if vel > 1.0:
+                            vel = vel / 127.0
+                        vel = max(0.0, min(1.0, vel))
+                        enriched.append(
+                            {
+                                "key": int(n.get("key", 0)),
+                                "startBeats": round(float(n.get("startBeats", 0.0)), 6),
+                                "durationBeats": round(float(n.get("durationBeats", 0.25) or 0.25), 6),
+                                "velocity": round(vel, 6),
+                                "velocity127": int(max(1, min(127, round(vel * 127.0)))),
+                                "chance": n.get("chance"),
+                                "muted": bool(n.get("muted")),
+                                "channel": int(n.get("channel", 0) or 0),
+                            }
+                        )
+                    enriched.sort(key=lambda n: (n["startBeats"], n["key"]))
+                    notes = enriched
+                    source = "canonical"
+            else:
+                warning = (
+                    "canonical notes sidecar does not match the live clip; returning grid notes "
+                    "(micro-timing finer than step_size may be unavailable)"
+                )
+    return {
+        "ok": True,
+        "track": {"index": track["index"], "name": track["name"]},
+        "slot": int(slot),
+        "clip": clip,
+        "stepSize": float(step_size),
+        "keyMin": int(key_min),
+        "keyMax": int(key_max),
+        "noteCount": len(notes),
+        "gridNoteCount": len(grid_notes),
+        "source": source,
+        "warning": warning,
+        "notes": notes,
+    }
+
+
+def _normalize_bwmcp_notes(notes: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for i, n in enumerate(notes):
+        key = n.get("key", n.get("pitch"))
+        if key is None:
+            raise BridgeError(f"notes[{i}] is missing key/pitch.", 400, "bad_request")
+        key = int(key)
+        if not (0 <= key <= 127):
+            raise BridgeError(f"notes[{i}].key must be 0..127.", 400, "bad_request")
+        start = float(n.get("startBeats", n.get("start", 0.0)) or 0.0)
+        if start < 0:
+            raise BridgeError(f"notes[{i}].startBeats must be >= 0.", 400, "bad_request")
+        dur = float(n.get("durationBeats", n.get("duration", 0.25)) or 0.25)
+        if dur <= 0:
+            raise BridgeError(f"notes[{i}].durationBeats must be > 0.", 400, "bad_request")
+        vel = float(n.get("velocity", 0.8) if n.get("velocity") is not None else 0.8)
+        if vel > 1.0:
+            vel = vel / 127.0
+        vel = max(0.001, min(1.0, vel))
+        spec = {
+            "key": key,
+            "startBeats": round(start, 6),
+            "durationBeats": round(dur, 6),
+            "velocity": round(vel, 6),
+            "releaseVelocity": 0.0,
+            "channel": int(n.get("channel", 0) or 0),
+        }
+        chance = n.get("chance")
+        if chance is not None:
+            ch = float(chance)
+            if ch > 1.0:
+                ch = ch / 100.0
+            if abs(ch - 1.0) > 1e-9:
+                spec["chance"] = round(max(0.0, min(1.0, ch)), 6)
+        if n.get("muted"):
+            spec["muted"] = True
+        out.append(spec)
+    out.sort(key=lambda n: (n["startBeats"], n["key"]))
+    return out
+
+
+def _clamp_overlapping_durations(notes: list[dict]) -> list[dict]:
+    """Clip durations so same-key notes do not overlap (Bitwig truncates these on load).
+
+    Matching the importer's truncation keeps the canonical sidecar's durations consistent
+    with what actually lands in the clip.
+    """
+    by_key: dict[int, list[dict]] = {}
+    for n in notes:
+        by_key.setdefault(int(n["key"]), []).append(n)
+    for group in by_key.values():
+        group.sort(key=lambda n: float(n["startBeats"]))
+        for i, n in enumerate(group[:-1]):
+            gap = float(group[i + 1]["startBeats"]) - float(n["startBeats"])
+            if gap > 1e-6 and float(n["durationBeats"]) > gap:
+                n["durationBeats"] = round(gap, 6)
+    return notes
+
+
+def _read_settled_grid_notes(
+    track_index: int,
+    slot: int,
+    expected_count: int,
+    *,
+    attempts: int = 16,
+    delay: float = 0.12,
+) -> list[dict]:
+    """Read the live grid until the note count matches and two reads agree.
+
+    `.bwmcp` imports settle asynchronously; an immediate read can see a partial clip and
+    poison the canonical sidecar's grid signature.
+    """
+    last_key = None
+    last_notes: list[dict] = []
+    for attempt in range(attempts):
+        rb = read_clip_notes(
+            slot, track_index=track_index, step_size=GRID_CANONICAL_STEP, use_canonical=False
+        )
+        grid_notes = rb["notes"]
+        sig = [
+            (
+                n["key"],
+                n["startBeats"],
+                n["durationBeats"],
+                n["velocity127"],
+            )
+            for n in grid_notes
+        ]
+        if len(grid_notes) == expected_count and sig == last_key:
+            return grid_notes
+        last_key = sig
+        last_notes = grid_notes
+        if attempt + 1 < attempts:
+            time.sleep(delay)
+    return last_notes
+
+
+def import_notes_clip(
+    track: dict,
+    slot: int,
+    notes: list[dict],
+    *,
+    name: str | None = None,
+    length_beats: float | None = None,
+    overwrite: bool = True,
+    take_snapshot: bool = True,
+    verify: bool = True,
+    session: dict | None = None,
+) -> dict:
+    """Write exact notes to a .bwmcp and import into a Clip Launcher slot."""
+    spec_notes = _clamp_overlapping_durations(_normalize_bwmcp_notes(notes))
+    if not spec_notes:
+        raise BridgeError("notes must not be empty.", 400, "empty_pattern")
+    if session is None:
+        try:
+            session = bridge_request("GET", "/v1/session", timeout=10)
+        except Exception:
+            session = {}
+    probe = _probe_clip(track["index"], int(slot))
+    existing_name = probe.get("name") if probe.get("exists") else None
+    if probe.get("exists") and not overwrite:
+        raise BridgeError(
+            f'Slot {slot} on "{track["name"]}" already contains a clip; set overwrite=true.',
+            409,
+            "slot_occupied",
+        )
+    snapshot = safe_snapshot(track, int(slot)) if (take_snapshot and probe.get("exists")) else None
+    base_name = name or existing_name or f"Edited Pattern t{track['index']}s{slot}"
+    clip_name = _unique_clip_name(base_name, existing_name)
+    if length_beats is None:
+        if probe.get("exists"):
+            length = float(probe.get("loopLength", 4.0) or 4.0)
+        else:
+            max_end = max(float(n["startBeats"]) + float(n["durationBeats"]) for n in spec_notes)
+            length = max(4.0, math.ceil(max_end / 4.0) * 4.0)
+    else:
+        length = float(length_beats)
+    if length <= 0:
+        raise BridgeError("length_beats must be > 0.", 400, "bad_request")
+    time_sig = ((session or {}).get("transport", {}) or {}).get("timeSignature") or "4/4"
+    spec = {
+        "schemaVersion": 1,
+        "type": "notes",
+        "name": clip_name,
+        "timeSignature": time_sig,
+        "durationBeats": round(length, 6),
+        "loopStartBeats": 0.0,
+        "loopDurationBeats": round(length, 6),
+        "loopEnabled": True,
+        "notes": spec_notes,
+    }
+    _ensure_dirs()
+    stamp = (
+        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-")
+        + f"{int(time.time() * 1000) % 1000:03d}Z"
+    )
+    out_path = GENERATED_DIR / f"{stamp}-{_slug(clip_name)}-{random.randrange(36**4):04x}.bwmcp"
+    atomic_write_json(out_path, spec, overwrite=True)
+    res = bridge_request(
+        "POST",
+        "/v1/clip/import",
+        body={
+            "trackIndex": track["index"],
+            "slot": int(slot),
+            "path": str(out_path),
+            "overwrite": bool(overwrite),
+        },
+        timeout=35,
+    )
+    actual_name = res.get("name", clip_name)
+    actual_loop = float(res.get("loopLength", length) or length)
+    record_clip_source(track["index"], int(slot), str(out_path), actual_name, actual_loop)
+    result = {
+        "ok": True,
+        "track": {"index": track["index"], "name": track["name"]},
+        "slot": int(slot),
+        "clipName": actual_name,
+        "loopLength": actual_loop,
+        "settled": res.get("settled"),
+        "notesWritten": len(spec_notes),
+        "file": str(out_path),
+        "snapshotId": snapshot["id"] if snapshot else None,
+        "bitwigUndo": "The import/replacement is undoable in Bitwig (Ctrl+Z / transport undo).",
+    }
+    if verify:
+        warnings: list[str] = []
+        max_delta = None
+        try:
+            grid_notes = _read_settled_grid_notes(track["index"], int(slot), len(spec_notes))
+            if len(grid_notes) == len(spec_notes):
+                save_pattern_store(
+                    track["index"],
+                    int(slot),
+                    clip_name=actual_name,
+                    loop_length=actual_loop,
+                    notes=spec_notes,
+                    grid_notes=grid_notes,
+                    grid_step=GRID_CANONICAL_STEP,
+                )
+            if len(grid_notes) != len(spec_notes):
+                warnings.append(f"readback note count {len(grid_notes)} != written {len(spec_notes)}")
+            else:
+                spec_by_key: dict[int, list[float]] = {}
+                grid_by_key: dict[int, list[float]] = {}
+                for sn in spec_notes:
+                    spec_by_key.setdefault(int(sn["key"]), []).append(float(sn["startBeats"]))
+                for gn in grid_notes:
+                    grid_by_key.setdefault(int(gn["key"]), []).append(float(gn["startBeats"]))
+                if set(spec_by_key) != set(grid_by_key):
+                    warnings.append("readback key set differs from written notes")
+                else:
+                    max_delta = 0.0
+                    for k in spec_by_key:
+                        s_list = sorted(spec_by_key[k])
+                        g_list = sorted(grid_by_key[k])
+                        if len(s_list) != len(g_list):
+                            warnings.append(f"readback count mismatch for key {k}")
+                            continue
+                        for s0, g0 in zip(s_list, g_list):
+                            # The live step read reports the grid cell a note starts in.
+                            expected_cell = math.floor(s0 / GRID_CANONICAL_STEP + 1e-9) * GRID_CANONICAL_STEP
+                            max_delta = max(max_delta, abs(expected_cell - g0))
+                    if max_delta > 1e-6:
+                        warnings.append(
+                            f"readback start cell delta {max_delta:.4f} beats exceeds grid cell {GRID_CANONICAL_STEP}"
+                        )
+            result["readback"] = {
+                "noteCount": len(grid_notes),
+                "source": "grid",
+                "maxGridDeltaBeats": round(max_delta, 4) if max_delta is not None else None,
+            }
+        except Exception as e:
+            warnings.append(f"readback failed: {type(e).__name__}: {e}")
+        result["warnings"] = warnings
+        result["verified"] = len(warnings) == 0
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Snapshots
 # ---------------------------------------------------------------------------
 
@@ -879,6 +1635,29 @@ def _capture_snapshot(track: dict, slot: int) -> dict | None:
         timeout=30,
     )
     clip_name = full.get("name") or ""
+    actual_loop = float(full.get("loopLength", loop_length) or loop_length)
+    notes_exact = None
+    try:
+        raw_notes = full.get("notes", [])
+        norm_for_sig = [
+            {
+                "startBeats": int(n.get("x", 0)) * SNAPSHOT_STEP_SIZE,
+                "key": int(n.get("y", 0)),
+                "velocity": float(n.get("velocity", 0.0) or 0.0),
+                "durationBeats": float(n.get("duration", 0.0) or 0.0),
+            }
+            for n in raw_notes
+        ]
+        store = load_pattern_store(track["index"], slot) if abs(SNAPSHOT_STEP_SIZE - GRID_CANONICAL_STEP) < 1e-9 else None
+        if (
+            store
+            and (store.get("clipName") or "") == clip_name
+            and abs(float(store.get("loopLength", 0.0) or 0.0) - actual_loop) < 1e-6
+            and store.get("gridSignature") == grid_signature(norm_for_sig, SNAPSHOT_STEP_SIZE)
+        ):
+            notes_exact = store.get("notes") or None
+    except Exception:
+        notes_exact = None
     snap = {
         "schemaVersion": 1,
         "id": snap_id,
@@ -900,6 +1679,7 @@ def _capture_snapshot(track: dict, slot: int) -> dict | None:
             "loopEnabled": full.get("loopEnabled"),
         },
         "notes": full.get("notes", []),
+        "notesExact": notes_exact,
         "sourceFile": _lookup_clip_source(track["index"], slot, clip_name),
     }
     _save_snapshot(snap)
@@ -914,7 +1694,7 @@ def _snapshot_meta(snap: dict) -> dict:
         "trackName": snap["trackName"],
         "slot": snap["slot"],
         "existed": snap["existed"],
-        "noteCount": len(snap.get("notes", [])),
+        "noteCount": len(snap.get("notesExact") or snap.get("notes", [])),
         "clipName": (snap.get("clip") or {}).get("name") or "",
         "sourceFile": snap.get("sourceFile"),
     }
@@ -986,6 +1766,49 @@ def restore_snapshot(snapshot_id: str) -> str:
             f"so the clip was deleted (deleted={str(bool(res.get('deleted'))).lower()})."
         )
     source = snap.get("sourceFile")
+    exact = snap.get("notesExact")
+    if exact:
+        try:
+            clip_meta = snap.get("clip") or {}
+            loop_len = clip_meta.get("loopLength") or snap.get("loopLengthBeats") or 4.0
+            res = import_notes_clip(
+                track,
+                slot,
+                exact,
+                name=clip_meta.get("name") or None,
+                length_beats=float(loop_len),
+                overwrite=True,
+                take_snapshot=False,
+                verify=True,
+            )
+            container = _restore_clip_container(snap["trackIndex"], slot, snap.get("clip"))
+            extra = ""
+            if container and container.get("ok"):
+                extra = (
+                    f' Container restored (loopStart={container.get("loopStart")}, '
+                    f'loopLength={container.get("loopLength")}, '
+                    f'playStart={container.get("playStart")}, '
+                    f'playStop={container.get("playStop")}, '
+                    f'loopEnabled={container.get("loopEnabled")}, '
+                    f'name="{container.get("name", "")}").'
+                )
+            elif container and not container.get("ok"):
+                extra = f' Container restore failed: {container.get("message")}'
+            final_name = (container or {}).get("name") if container and container.get("ok") else None
+            final_loop = (container or {}).get("loopLength") if container and container.get("ok") else None
+            _update_pattern_store_meta(
+                snap["trackIndex"],
+                slot,
+                clip_name=final_name,
+                loop_length=float(final_loop) if final_loop is not None else None,
+            )
+            return (
+                f'Restored snapshot {snap["id"]} with exact micro-timed notes ({len(exact)} notes) '
+                f'into "{track["name"]}" slot {slot} (clip "{res.get("clipName", "")}").'
+                + extra
+            )
+        except Exception:
+            pass
     if source and Path(source).is_file():
         try:
             res = bridge_request(
@@ -1006,6 +1829,7 @@ def restore_snapshot(snapshot_id: str) -> str:
                 res.get("name") or (snap.get("clip") or {}).get("name") or "",
                 res.get("loopLength"),
             )
+            clear_pattern_store(snap["trackIndex"], slot)
             container = _restore_clip_container(snap["trackIndex"], slot, snap.get("clip"))
             extra = ""
             if container and container.get("ok"):
@@ -1063,6 +1887,7 @@ def restore_snapshot(snapshot_id: str) -> str:
         timeout=25,
     )
     clear_clip_source(snap["trackIndex"], slot)
+    clear_pattern_store(snap["trackIndex"], slot)
     container = _restore_clip_container(snap["trackIndex"], slot, snap.get("clip"))
     loop = (res.get("clip") or {}).get("loopLength", snap.get("loopLengthBeats"))
     extra = ""
@@ -1129,6 +1954,7 @@ def import_clip(
     record_clip_source(
         track["index"], slot, abs_path, res.get("name") or "", res.get("loopLength")
     )
+    clear_pattern_store(track["index"], slot)
     return {
         "ok": True,
         "track": {"index": track["index"], "name": track["name"]},
@@ -1161,6 +1987,7 @@ def delete_clip(
     snapshot = safe_snapshot(track, slot)
     res = _delete_clip_raw(track, slot)
     clear_clip_source(track["index"], slot)
+    clear_pattern_store(track["index"], slot)
     return {
         "ok": True,
         "track": {"index": track["index"], "name": track["name"]},
@@ -1548,6 +2375,7 @@ def write_drum_pattern(
             timeout=25,
         )
         clear_clip_source(track["index"], slot)
+        clear_pattern_store(track["index"], slot)
         return {
             "ok": True,
             "sync": "grid",
@@ -1624,6 +2452,18 @@ def write_drum_pattern(
         timeout=35,
     )
     record_clip_source(track["index"], slot, str(out_path), clip_name, length)
+    try:
+        rb = read_clip_notes(slot, track_index=track["index"], use_canonical=False)
+        save_pattern_store(
+            track["index"],
+            slot,
+            clip_name=res.get("name", clip_name),
+            loop_length=res.get("loopLength", length),
+            notes=notes,
+            grid_notes=rb["notes"],
+        )
+    except Exception:
+        clear_pattern_store(track["index"], slot)
     timing_bits = []
     if swing_f > 0:
         timing_bits.append(f"swing {swing_f * 100:.0f}% of step")

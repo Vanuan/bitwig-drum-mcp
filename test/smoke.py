@@ -180,6 +180,17 @@ async def run():
                     "inspect_drum_kit",
                     "set_drum_params",
                     "load_sample_to_pad",
+                    "read_clip_notes",
+                    "adjust_drum_pattern",
+                    "edit_clip_notes",
+                    "inspect_pad_params",
+                    "set_pad_param",
+                    "list_native_devices",
+                    "insert_pad_device",
+                    "delete_pad_device",
+                    "clip_properties",
+                    "analyze_beat_wave",
+                    "synthesize_beat_wave",
                     "search_samples",
                     "read_drum_pattern",
                     "write_drum_pattern",
@@ -688,6 +699,61 @@ async def run():
                 txt,
             )
 
+            res, txt = await call(
+                "read_clip_notes", {"track_index": TRACK_INDEX, "slot": SLOT}
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "read_clip_notes",
+                (not res.isError) and data.get("noteCount") == 14 and data.get("source") in ("grid", "canonical"),
+                txt[:400],
+            )
+
+            res, txt = await call(
+                "adjust_drum_pattern",
+                {
+                    "track_index": TRACK_INDEX,
+                    "slot": SLOT,
+                    "timing_offset_ms": 4,
+                    "velocity_scale": 0.95,
+                    "dry_run": True,
+                },
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "adjust_drum_pattern dry_run",
+                (not res.isError)
+                and data.get("dryRun") is True
+                and data.get("written") is False
+                and data.get("notesRead") == 14
+                and data.get("movedNotes", 0) > 0,
+                txt[:500],
+            )
+
+            res, txt = await call(
+                "clip_properties", {"track_index": TRACK_INDEX, "slot": SLOT}
+            )
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "clip_properties read",
+                (not res.isError)
+                and data.get("exists") is True
+                and float(data.get("loopLength", 0)) >= 4.0
+                and "shuffle" in data,
+                txt[:400],
+            )
+
+            res, txt = await call("analyze_beat_wave", {"wav_path": drums})
+            data = json.loads(txt) if txt.startswith("{") else {}
+            check(
+                "analyze_beat_wave",
+                (not res.isError)
+                and data.get("sourceType") == "audio"
+                and isinstance(data.get("envelopeRel"), list)
+                and (data.get("recipe") or {}).get("kind") in ("pitch_sweep_sine", "sample_profile"),
+                txt[:400],
+            )
+
             if os.environ.get("SMOKE_ARRANGEMENT") == "1":
                 res, txt = await call(
                     "print_slot_to_arrangement",
@@ -820,6 +886,64 @@ async def run():
                         "inspect assigned kit",
                         (not res.isError) and "Drum Machine" in txt,
                         txt[:300],
+                    )
+                    res, txt = await call("list_native_devices", {"query": "E-Kick"})
+                    data = json.loads(txt) if txt.startswith("{") else {}
+                    devices = data.get("devices") or []
+                    check(
+                        "list_native_devices E-Kick",
+                        (not res.isError)
+                        and len(devices) >= 1
+                        and devices[0].get("name") == "E-Kick"
+                        and bool(devices[0].get("uuid")),
+                        txt[:400],
+                    )
+                    res, txt = await call(
+                        "insert_pad_device",
+                        {
+                            "track_index": scratch_idx,
+                            "pad_key": 80,
+                            "device": "E-Kick",
+                        },
+                    )
+                    data = json.loads(txt) if txt.startswith("{") else {}
+                    inserted = data.get("devicesAfter") or []
+                    check(
+                        "insert_pad_device E-Kick",
+                        (not res.isError)
+                        and data.get("verified") is True
+                        and any(d.get("name") == "E-Kick" for d in inserted),
+                        txt[:500],
+                    )
+                    res, txt = await call(
+                        "inspect_pad_params",
+                        {"track_index": scratch_idx, "pad_key": 80},
+                    )
+                    data = json.loads(txt) if txt.startswith("{") else {}
+                    param_names = [
+                        p.get("name")
+                        for pg in (data.get("pages") or [])
+                        for p in (pg.get("parameters") or [])
+                    ]
+                    check(
+                        "inspect_pad_params E-Kick",
+                        (not res.isError)
+                        and data.get("deviceName") == "E-Kick"
+                        and "Tuning" in param_names
+                        and "Amount" in param_names,
+                        txt[:500],
+                    )
+                    res, txt = await call(
+                        "delete_pad_device",
+                        {"track_index": scratch_idx, "pad_key": 80, "device_index": 0},
+                    )
+                    data = json.loads(txt) if txt.startswith("{") else {}
+                    check(
+                        "delete_pad_device E-Kick",
+                        (not res.isError)
+                        and data.get("verified") is True
+                        and data.get("deletedDeviceName") == "E-Kick",
+                        txt[:500],
                     )
                     sample_path = None
                     for root in installed_package_roots():
