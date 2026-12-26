@@ -717,11 +717,13 @@ def transport(
         "setPosition(start_beats), arrangerRecord(true), launchClip(track, slot), play, wait until the "
         "playhead reaches end_beats minus max(stop_margin_beats, stop_lead_sec * tempo / 60), then stop, "
         "arrangerRecord(false), returnToArrangement(track) in a finally block. Realtime playback takes "
-        "the full song length (use start_job for long prints); a single Bitwig Undo reverts the pass."
+        "the full song length (use start_job for long prints); a single Bitwig Undo reverts the pass. "
+        "To copy from a hidden group child Arrangement clip, omit slot and pass "
+        "source_group_child_name or source_group_child_index plus end_beats (offline/auto only)."
     ),
 )
 def print_slot_to_arrangement(
-    slot: int,
+    slot: int | None = None,
     track_name: str | None = None,
     track_index: int | None = None,
     start_beats: float = 0.0,
@@ -734,6 +736,9 @@ def print_slot_to_arrangement(
     mode: Literal["auto", "offline", "realtime"] = "auto",
     replace_overlapping: bool = False,
     name: str | None = None,
+    source_group_child_name: str | None = None,
+    source_group_child_index: int | None = None,
+    source_clip_index: int | None = None,
 ) -> str:
     try:
         return _pretty(
@@ -751,6 +756,9 @@ def print_slot_to_arrangement(
                 mode=mode,
                 replace_overlapping=replace_overlapping,
                 name=name,
+                source_group_child_name=source_group_child_name,
+                source_group_child_index=source_group_child_index,
+                source_clip_index=source_clip_index,
             )
         )
     except Exception as e:

@@ -2052,7 +2052,7 @@ def _print_preflight(session: dict, target_index: int, stop_other_launcher_track
 
 
 def print_slot_to_arrangement(
-    slot: int,
+    slot: int | None = None,
     track_name: str | None = None,
     track_index: int | None = None,
     start_beats: float = 0.0,
@@ -2065,6 +2065,9 @@ def print_slot_to_arrangement(
     mode: str = "auto",
     replace_overlapping: bool = False,
     name: str | None = None,
+    source_group_child_name: str | None = None,
+    source_group_child_index: int | None = None,
+    source_clip_index: int | None = None,
 ) -> dict:
     """Print a Launcher clip onto its track's Arrangement.
 
@@ -2090,13 +2093,90 @@ def print_slot_to_arrangement(
         raise BridgeError("mode must be auto, offline, or realtime", 400, "bad_request")
     if not math.isfinite(float(start_beats)) or float(start_beats) < 0:
         raise BridgeError("start_beats must be >= 0", 400, "bad_request")
-    if slot is None or int(slot) < 0:
-        raise BridgeError("slot >= 0 is required", 400, "bad_request")
     if not math.isfinite(float(stop_margin_beats)) or float(stop_margin_beats) < 0:
         raise BridgeError("stop_margin_beats must be >= 0", 400, "bad_request")
     if not math.isfinite(float(stop_lead_sec)) or float(stop_lead_sec) < 0:
         raise BridgeError("stop_lead_sec must be >= 0", 400, "bad_request")
+    has_source_child = (
+        source_group_child_name is not None or source_group_child_index is not None
+    )
+    if has_source_child:
+        if source_group_child_name is not None and (
+            not isinstance(source_group_child_name, str) or not source_group_child_name.strip()
+        ):
+            raise BridgeError("source_group_child_name must be a non-empty string", 400, "bad_request")
+        if source_group_child_index is not None and (
+            isinstance(source_group_child_index, bool)
+            or not isinstance(source_group_child_index, int)
+            or source_group_child_index < 0
+        ):
+            raise BridgeError(
+                "source_group_child_index must be a non-negative integer", 400, "bad_request"
+            )
+        if source_clip_index is not None and (
+            isinstance(source_clip_index, bool)
+            or not isinstance(source_clip_index, int)
+            or source_clip_index < 0
+        ):
+            raise BridgeError(
+                "source_clip_index must be a non-negative integer", 400, "bad_request"
+            )
+        if slot is not None:
+            raise BridgeError(
+                "slot cannot be combined with source_group_child_name/index",
+                400,
+                "bad_request",
+            )
+        if mode == "realtime":
+            raise BridgeError(
+                "source group-child printing is offline-only; use mode=auto or offline",
+                400,
+                "bad_request",
+            )
+        if end_beats is None:
+            raise BridgeError(
+                "end_beats is required when printing from a source group child",
+                400,
+                "bad_request",
+            )
+    elif slot is None or int(slot) < 0:
+        raise BridgeError("slot >= 0 is required", 400, "bad_request")
     track, session = resolve_track(track_name, track_index)
+    if has_source_child:
+        start = float(start_beats)
+        end = float(end_beats)
+        if not (end > start):
+            raise BridgeError("end_beats must be greater than start_beats", 400, "bad_request")
+        tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
+        body = {
+            "trackIndex": track["index"],
+            "startBeats": start,
+            "endBeats": end,
+            "apply": True,
+            "replaceOverlapping": bool(replace_overlapping),
+            "sourceClipIndex": int(source_clip_index or 0),
+        }
+        if source_group_child_name is not None:
+            body["sourceGroupChildName"] = source_group_child_name.strip()
+        if source_group_child_index is not None:
+            body["sourceGroupChildIndex"] = int(source_group_child_index)
+        if name:
+            body["name"] = name
+        res = bridge_request("POST", "/v1/5.2/arranger/clip/print", body=body, timeout=60.0)
+        res["ok"] = bool(res.get("ok", True))
+        res["mode"] = "offline"
+        res["track"] = {"index": track["index"], "name": track["name"]}
+        res["source"] = {
+            "kind": "group_child",
+            "name": source_group_child_name,
+            "index": source_group_child_index,
+            "clipIndex": int(source_clip_index or 0),
+        }
+        res["startBeats"] = start
+        res["endBeats"] = end
+        res["durationBeats"] = round(end - start, 4)
+        res["tempo"] = tempo
+        return res
     probe = _probe_clip(track["index"], int(slot))
     if not probe.get("exists"):
         raise BridgeError(
