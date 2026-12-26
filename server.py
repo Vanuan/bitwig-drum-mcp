@@ -9,7 +9,9 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 # Ensure sibling modules import when launched as `python server.py`.
 HERE = Path(__file__).resolve().parent
@@ -52,9 +54,16 @@ mcp = FastMCP(
         "prior clips (step-grid writes are not in Bitwig's Undo stack, .bwmcp imports are). Audio "
         "paths may be absolute or relative to the configured audio root. Two-take vocal alignment "
         "is provided by the separate voice-mcp server; its .bwmcp output can be imported here with "
-        "import_clip. Canonical core tools also include launch_scene, read_clip, write_clip, "
-        "list_devices, and set_device_param; scene launches may start playback, device tools may "
-        "change selection/focus, and clip grid writes are not in Bitwig's Undo stack."
+        "import_clip. Prefer complete factory Drum Machine kit presets (list_drum_kits + "
+        "load_drum_kit_preset, or assign_drum_machine(preset=...)) over inserting an empty init "
+        "Drum Machine and manually loading individual WAVs with load_sample_to_pad, unless the "
+        "user explicitly asks to build a custom sample kit. UI/controller tools include "
+        "get_view_context/set_view_context (Clip Launcher vs Arranger), get_panels/set_panels "
+        "(layout and window toggles), focus_drum_kit/scroll_drum_pad_bank (bring the played Drum "
+        "Machine pad bank into view), and get_pad_triggers (verify notes actually fire pads). "
+        "Canonical core tools also include launch_scene, read_clip, write_clip, list_devices, and "
+        "set_device_param; scene launches may start playback, device/UI tools may change "
+        "selection/focus, and clip grid writes are not in Bitwig's Undo stack."
     ),
     log_level="WARNING",
 )
@@ -197,7 +206,11 @@ def get_project() -> str:
     description=(
         "Enumerate audio files under scope='project', 'recordings', 'samples', or 'assets' "
         "(Bitwig-discovered library/sound-content roots, plus optional BITWIG_ASSET_ROOTS). "
-        "Optional glob pattern, subdir (relative), recursive, sort, and limit. Returns short "
+        "Optional glob pattern, subdir (relative), recursive, sort, and limit. subdir is resolved "
+        "across every configured root (including legacy installed-package samples/ layout) and "
+        "returns not_found only if it exists in none of them. Duplicate factory samples across "
+        "installed-packages versions (e.g. 5.0 and 1.0) are deduplicated by normalized relative "
+        "path, preferring the newest package version. Returns short "
         "fileId handles (rec:/smp:/proj:/asset:) usable as file_ref/wav_path by DSP tools; "
         "include_metadata reads headers with soundfile.info only. Read-only."
     ),
@@ -262,19 +275,26 @@ def list_scenes() -> str:
     title="Launch clip (canonical)",
     description=(
         "Launch a Clip Launcher slot on a resolved track. This may start transport playback; "
-        "returns the launched state and settled transport state."
+        "returns the launched state and settled transport state. By default (focus_launcher=true) "
+        "the bridge also switches the Bitwig UI to Clip Launcher context: shows the Clip Launcher "
+        "pane, selects the track in the editor/mixer, selects the slot and shows the clip in the "
+        "detail editor so the playing clip and notes/piano roll are visible. Returns "
+        "clipLauncherVisible, isPlaying, isPlaybackQueued, playbackRoute, slotSelected, "
+        "slotShownInEditor and focusWarnings."
     ),
 )
 def launch_clip(
     slot: int,
     track_name: str | None = None,
     track_index: int | None = None,
+    focus_launcher: bool = True,
 ) -> str:
     return _canonical_tool(
         bitwig.launch_clip,
         slot=slot,
         track_name=track_name,
         track_index=track_index,
+        focus_launcher=focus_launcher,
     )
 
 
@@ -283,18 +303,22 @@ def launch_clip(
     description=(
         "Launch a scene by scene_index or scene_name. If both are supplied they must resolve to "
         "the same scene. Launching a scene may start transport playback and affects every track "
-        "in the scene; empty scenes are valid. Returns the resolved scene and settled transport "
-        "state."
+        "in the scene; empty scenes are valid. By default (focus_launcher=true) the bridge shows "
+        "the Clip Launcher pane and focuses a representative populated/playing slot in that scene "
+        "in the Clip Launcher + detail editor. Returns the resolved scene, focused track/slot, "
+        "clipLauncherVisible/timelineVisible, and settled transport state."
     ),
 )
 def launch_scene(
     scene_index: int | None = None,
     scene_name: str | None = None,
+    focus_launcher: bool = True,
 ) -> str:
     return _canonical_tool(
         bitwig.launch_scene,
         scene_index=scene_index,
         scene_name=scene_name,
+        focus_launcher=focus_launcher,
     )
 
 
@@ -351,6 +375,7 @@ def write_clip(
     mode: Literal["replace", "merge"] = "replace",
     name: str | None = None,
     length_beats: float | None = None,
+    focus_launcher: bool = True,
 ) -> str:
     return _canonical_tool(
         bitwig.write_clip,
@@ -362,6 +387,7 @@ def write_clip(
         mode=mode,
         name=name,
         length_beats=length_beats,
+        focus_launcher=focus_launcher,
     )
 
 
@@ -431,8 +457,13 @@ def set_device_param(
         "Insert a Drum Machine device on an Instrument track using the public Extension API. "
         "Resolve the track by track_name or track_index. position is end (default), start, "
         "before, after, or replace; before/after/replace require device_index or device_name "
-        "to identify the existing device. Returns the resolved track and inserted/replaced "
-        "device info with index/name/preset/hasDrumPads."
+        "to identify the existing device. PREFER loading a complete factory kit preset by passing "
+        "preset/kit_name (e.g. 'Legend 808 Normal Kit', 'Legend 606 Multi Kit', 'Legend 909 Normal Kit'); "
+        "call list_drum_kits to discover installed kits. Without a preset this inserts an empty init "
+        "Drum Machine rack. With a preset the bridge loads the .bwpreset directly, waits for pads to "
+        "populate, scrolls/focuses the Drum Machine pad UI to the populated bank, and returns the "
+        "populated pads and padMap directly in the response. Ambiguous names return 409 ambiguous_preset; "
+        "unknown names return 404 preset_not_found."
     ),
 )
 def assign_drum_machine(
@@ -441,11 +472,67 @@ def assign_drum_machine(
     position: Literal["end", "start", "before", "after", "replace"] = "end",
     device_index: int | None = None,
     device_name: str | None = None,
+    preset: str | None = None,
+    kit_name: str | None = None,
 ) -> str:
     return _canonical_tool(
         bitwig.assign_drum_machine,
         track_name=track_name,
         track_index=track_index,
+        position=position,
+        device_index=device_index,
+        device_name=device_name,
+        preset=preset,
+        kit_name=kit_name,
+    )
+
+
+@mcp.tool(
+    title="List factory Drum Machine kit presets",
+    description=(
+        "List installed factory Drum Machine kit presets (.bwpreset) discovered from Bitwig's "
+        "installed-packages roots (e.g. Classic Drum Machines: Legend 808 Normal Kit, Legend 808 "
+        "Multi Kit, Legend 606 Normal Kit, Legend 606 Multi Kit, Legend 909 Normal Kit, Legend 707 Kit, "
+        "Berlin 512 Kit, California Kit Hi/Mid/Low, ASM Kit 1/2, YFM Kit 1/2, Tokyo KR55 Kit). "
+        "Optional query filters by name/path (case-insensitive substring). Returns name, path, pack, "
+        "validated. Use a returned name with load_drum_kit_preset or assign_drum_machine(preset=...). "
+        "Prefer loading a complete kit over manually populating an empty init Drum Machine with WAVs "
+        "unless the user asks for a custom sample kit."
+    ),
+)
+def list_drum_kits(query: str | None = None) -> str:
+    return _canonical_tool(bitwig.list_drum_kits, query=query)
+
+
+@mcp.tool(
+    title="Load Drum Machine kit preset",
+    description=(
+        "Load a complete factory Drum Machine kit preset onto an Instrument track. By default "
+        "replaces the track's existing Drum Machine device in place, or appends one if the track has "
+        "no Drum Machine. Provide preset_name (or kit_name alias) from list_drum_kits, e.g. "
+        "'Legend 808 Normal Kit' or 'Legend 606 Multi Kit'. position/device_index/device_name force "
+        "a specific chain operation (start/end/before/after/replace). The bridge inserts the .bwpreset, "
+        "waits until kit pads settle, scrolls the Drum Machine pad view to the populated bank (C1 "
+        "36..51 for factory kits), focuses the UI pad bank, and returns the populated pads + padMap, "
+        "bankStart/bankEnd, padScrollPosition, UI focus fields, and verification directly so no extra "
+        "inspect_drum_kit call is needed. Errors: 404 preset_not_found, 409 ambiguous_preset."
+    ),
+)
+def load_drum_kit_preset(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    preset_name: str | None = None,
+    kit_name: str | None = None,
+    position: Literal["end", "start", "before", "after", "replace"] | None = None,
+    device_index: int | None = None,
+    device_name: str | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.load_drum_kit_preset,
+        track_name=track_name,
+        track_index=track_index,
+        preset_name=preset_name,
+        kit_name=kit_name,
         position=position,
         device_index=device_index,
         device_name=device_name,
@@ -456,12 +543,20 @@ def assign_drum_machine(
     title="Load sample to Drum Machine pad",
     description=(
         "Load an audio file onto a Drum Machine pad using the public DrumPad.insertionPoint().insertFile "
-        "API. With pad_key/pad_name omitted, picks the first free pad key (prefers 36..127). "
+        "API. Pad keys are absolute MIDI notes (0..127), independent of the Drum Machine pad-grid scroll. "
+        "The bridge scrolls the visible 16-pad DrumPadBank to the bank containing the target pad "
+        "(C1 bank 36..51 by default when no pad_key/pad_name is given, or the containing 16-pad bank "
+        "for an explicit pad_key), waits for the scroll position to settle, moves the Drum Machine "
+        "pad-grid UI widget (drum_pads_scroller_widget scroll_position) to that bank via reflection, "
+        "then focuses the pad in the Drum Machine editor (selectInEditor) so the UI visibly scrolls "
+        "to the loaded bank. "
         "On an empty pad this creates the pad and a Sampler device and names the pad after the sample; "
         "on an occupied pad it replaces the existing sampler sample only when overwrite=true "
         "(otherwise 409 pad_occupied). The inserted sample path must be inside the configured "
         "read roots (project samples/recordings, managed samples, or discovered Bitwig asset roots). "
-        "Returns padKey, before/after pad and sample names, created/replaced state, and verified readback."
+        "Polls until the pad + Sampler + sampleName settle, and returns padKey, bankStart/bankEnd, "
+        "padScrollPosition, padFocused, uiPadWidgetFound/uiPadBankFocused/uiPadScrollBefore/uiPadScrollAfter, "
+        "devicePanelVisible, before/after pad and sample names, created/replaced state, and verified readback."
     ),
 )
 def load_sample_to_pad(
@@ -487,13 +582,193 @@ def load_sample_to_pad(
 
 @mcp.tool(
     title="Inspect Drum Machine kit",
-    description="Read the Drum Machine on a track: populated pads (MIDI key, name, mute, solo, volume, pan) and the active remote-control page. Pad names are kit-specific — always use this instead of assuming General MIDI.",
+    description="Read the Drum Machine on a track: populated pads with their true absolute MIDI keys (0..127, independent of where the pad-grid scroll currently is), pad name, mute, solo, volume, pan, the visible 16-pad bank (padBankStart..padBankEnd / padScrollPosition), and the active remote-control page. Also reports the live Drum Machine UI pad-grid widget focus (uiPadWidgetFound, uiPadBankFocused, uiPadScrollBefore/uiPadScrollAfter) read from drum_pads_scroller_widget scroll_position. Pad names are kit-specific — always use this instead of assuming General MIDI.",
 )
 def inspect_drum_kit(track_name: str | None = None, track_index: int | None = None) -> str:
     try:
         return bitwig.inspect_drum_kit(track_name=track_name, track_index=track_index)
     except Exception as e:
         raise ToolError(f"{type(e).__name__}: {e}")
+
+
+@mcp.tool(
+    title="Focus Drum Machine kit / pad bank in Bitwig UI",
+    description=(
+        "Bring the Drum Machine pad bank into focus in the Bitwig window. By default selects the "
+        "track and Drum Machine device, ensures the Device panel is visible, and scrolls/focuses "
+        "the visible 16-pad bank containing the first populated pad (or the target pad_key, 0..127 "
+        "absolute MIDI note). pad_key is independent of the current pad-grid scroll. Returns the "
+        "resolved padKey, bankStart/bankEnd, padScrollPosition, track/device/pad editor-selection "
+        "flags, live UI pad-grid fields (uiPadWidgetFound, uiPadBankFocused, "
+        "uiPadScrollBefore/uiPadScrollAfter, uiPadVisibleColumns/Rows), devicePanelVisible, and "
+        "verification. Side effects: changes track/device selection and may show the Device panel."
+    ),
+)
+def focus_drum_kit(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.focus_drum_kit,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+    )
+
+
+@mcp.tool(
+    title="Scroll Drum Machine pad bank",
+    description=(
+        "Scroll the visible 16-pad Drum Machine bank to the bank containing pad_key (0..127 "
+        "absolute MIDI note) or to an explicit bank_start (0..112; C1 bank starts at 36, C#1 at 52, etc.). If both pad_key and "
+        "bank_start are supplied they must agree. The bridge moves DrumPadBank and the live Drum "
+        "Machine UI pad-grid widget (drum_pads_scroller_widget scroll_position), waits for the "
+        "scroll position to settle, ensures the Device panel is visible, and focuses the pad bank "
+        "in the editor. Provide pad_key OR bank_start (at least one required). Returns resolved "
+        "bankStart/bankEnd, padScrollPosition, settled, populated pads in that bank, UI focus "
+        "fields, devicePanelVisible, and verification (verified when settled). Side effects: "
+        "changes track/device selection and may show the Device panel."
+    ),
+)
+def scroll_drum_pad_bank(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    bank_start: int | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.scroll_drum_pad_bank,
+        track_name=track_name,
+        track_index=track_index,
+        pad_key=pad_key,
+        bank_start=bank_start,
+    )
+
+
+@mcp.tool(
+    title="Get Drum Machine pad trigger latch",
+    description=(
+        "Read the Drum Machine note-on trigger latch (pads actually triggered by MIDI notes) "
+        "maintained by the bridge's pad note observers. Optional pad_key (0..127 absolute MIDI "
+        "note) filters to one pad. clear=true resets the latch after reading (default false keeps "
+        "it). Returns triggered (bool), padKey, count, lastVelocity, lastAgeMs, clear, and triggers "
+        "rows with padKey/name/count/velocity/ageMs. Use it to verify that a written clip note on a "
+        "given key actually fires the expected Drum Machine pad."
+    ),
+)
+def get_pad_triggers(
+    pad_key: int | None = None,
+    clear: bool = False,
+) -> str:
+    return _canonical_tool(
+        bitwig.get_pad_triggers,
+        pad_key=pad_key,
+        clear=clear,
+    )
+
+
+@mcp.tool(
+    title="Get Bitwig view context",
+    description=(
+        "Read the current Bitwig view context: clipLauncherVisible, timelineVisible (Arranger), "
+        "derived context (clip_launcher / arranger / both / none), panelLayout, and displayProfile."
+    ),
+)
+def get_view_context() -> str:
+    return _canonical_tool(bitwig.get_view_context)
+
+
+@mcp.tool(
+    title="Set Bitwig view context",
+    description=(
+        "Switch Bitwig cleanly between the Clip Launcher and Arranger views. context accepts "
+        "'clip_launcher' (shows Clip Launcher, hides Arranger timeline) or 'arranger' (shows "
+        "Arranger timeline, hides Clip Launcher) or 'both'. Optional clip_launcher/timeline booleans "
+        "override individually; layout sets the panel preset (arrange/mix/edit); optional "
+        "track_name/track_index/slot also selects the track and slot and shows the clip in the "
+        "detail editor. Verified via live readback."
+    ),
+)
+def set_view_context(
+    context: Literal["clip_launcher", "arranger", "both"] | None = None,
+    clip_launcher: bool | None = None,
+    timeline: bool | None = None,
+    layout: Literal["arrange", "mix", "edit"] | None = None,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    slot: int | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.set_view_context,
+        context=context,
+        clip_launcher=clip_launcher,
+        timeline=timeline,
+        layout=layout,
+        track_name=track_name,
+        track_index=track_index,
+        slot=slot,
+    )
+
+
+@mcp.tool(
+    title="Get Bitwig panel layout and toggles",
+    description=(
+        "Read Bitwig's panel layout preset (ARRANGE / MIX / EDIT) and the visibility of the document "
+        "panels: devices (Device panel), detailEditor, automationEditor, mixer (mutually exclusive "
+        "editor panel types; hiding all hides the editor pane), inspector, browser, mappings, "
+        "onscreenKeyboard, project, outputMonitoring, clipLauncher (Clip Launcher panel), and "
+        "arranger (Arranger timeline). Returns panels map plus per-panel details/errors."
+    ),
+)
+def get_panels() -> str:
+    return _canonical_tool(bitwig.get_panels)
+
+
+@mcp.tool(
+    title="Set Bitwig panel layout and toggles",
+    description=(
+        "Control Bitwig's window panel toggles explicitly. layout sets the panel preset mode "
+        "(arrange, mix, edit). Panel booleans show/hide: devices (Device panel), detail_editor, "
+        "automation_editor, mixer (the editor panel types are mutually exclusive; setting one true "
+        "switches to it; setting the active one false hides the editor panel completely), inspector, "
+        "browser, mappings, onscreen_keyboard, project, output_monitoring, clip_launcher (Clip "
+        "Launcher panel), and arranger (Arranger timeline). Only provided fields change; each is "
+        "verified by document-widget readback. Note: /v1/kit/focus and load_sample_to_pad now "
+        "automatically ensure the Device panel is visible before focusing the Drum Machine bank."
+    ),
+)
+def set_panels(
+    layout: str | None = None,
+    devices: bool | None = None,
+    inspector: bool | None = None,
+    mixer: bool | None = None,
+    detail_editor: bool | None = None,
+    automation_editor: bool | None = None,
+    browser: bool | None = None,
+    mappings: bool | None = None,
+    onscreen_keyboard: bool | None = None,
+    project: bool | None = None,
+    output_monitoring: bool | None = None,
+    clip_launcher: bool | None = None,
+    arranger: bool | None = None,
+) -> str:
+    return _canonical_tool(
+        bitwig.set_panels,
+        layout=layout,
+        devices=devices,
+        inspector=inspector,
+        mixer=mixer,
+        detail_editor=detail_editor,
+        automation_editor=automation_editor,
+        browser=browser,
+        mappings=mappings,
+        onscreen_keyboard=onscreen_keyboard,
+        project=project,
+        output_monitoring=output_monitoring,
+        clip_launcher=clip_launcher,
+        arranger=arranger,
+    )
 
 
 @mcp.tool(
@@ -575,31 +850,51 @@ def read_drum_pattern(
 @mcp.tool(
     title="Write drum pattern",
     description=(
-        "Write a drum pattern into a Clip Launcher slot. Provide grid (pad name -> step string, e.g. "
-        "{'Kick':'x...x...x...x...'}) or hits. By default uses the step grid via /v1/clip/grid; when name, "
-        "swing, humanize, timing_jitter_ms or velocity_jitter is set (or sync:'import'), it writes a "
-        ".bwmcp file and imports it so micro-timing survives and Bitwig Undo applies. overwrite defaults "
-        "to false; a snapshot of the prior clip is saved before any replacement. Grid chars: '.' '-' rest, "
-        "'X' accent 1.0, 'x' hit 0.8, 'o' medium 0.6, 'g' ghost 0.3, digits '1'-'9' = velocity/9."
+        "Write a drum pattern into a Clip Launcher slot from grid (pad name -> step string) or hits. "
+        "Grid chars: '.' '-' rest, 'X' accent 1.0, 'x' hit 0.8, 'o' medium 0.6, 'g' ghost 0.3, "
+        "digits '1'-'9' = velocity/9.\n"
+        "Swing: use swing_percent (50..75; 50=straight, 56=offbeat at 0.56 of the pair, 66.7=triplet) "
+        "with swing_grid_beats (0.5 for 8th-note pairs, 0.25 for 16th-note pairs). Example with 8ths "
+        "and 56% swing: positions are 0.0, 0.56, 1.0, 1.56 (never 0.06). Legacy swing is a fraction of "
+        "swing_grid_beats added to odd subdivisions (0.2 = +20% of the step; kept for compatibility).\n"
+        "Per-pad timing: per_pad={'606 Snare': 14} (or {'606 Snare': {'timing_offset_ms': 14}}) shifts "
+        "that pad by milliseconds in the same call. Nonzero swing_percent/swing, per_pad offsets, "
+        "humanize, name, or sync='import' writes a .bwmcp import so micro-timing survives and Bitwig "
+        "Undo applies; otherwise uses /v1/clip/grid. overwrite=false default; snapshot saved first.\n"
+        "Hits fields: key int 0..127 OR pad/pad_name str; step float >=0 (in step_beats) OR "
+        "startBeats/start_beats float >=0 (absolute beats); velocity float 0..1 (or int 1..127, "
+        "default 0.8); durationBeats/duration_beats float >0 beats (default step_beats); optional "
+        "chance 0..1 and muted bool.\n"
+        "Line 1: hits=[{'pad':'606 Kick','step':0,'velocity':0.9,'durationBeats':0.25},"
+        "{'pad_name':'606 Snare','startBeats':1.0,'velocity':0.8}].\n"
+        "Line 2: write_drum_pattern(slot=0, step_beats=0.25, "
+        "grid={'606 HH Closed':'x.x.x.x.x.x.x.x.','606 Snare':'....x.......x...'}, "
+        "swing_percent=56, swing_grid_beats=0.5, per_pad={'606 Snare': 14}, overwrite=True).\n"
+        "By default focus_launcher=true shows the Clip Launcher pane, selects the track/slot, and "
+        "opens the clip in the Detail Editor."
     ),
 )
 def write_drum_pattern(
-    slot: int,
-    track_name: str | None = None,
-    track_index: int | None = None,
-    overwrite: bool = False,
-    mode: Literal["replace", "merge"] = "replace",
-    step_beats: float = 0.25,
-    length_beats: float | None = None,
-    grid: dict[str, str] | None = None,
-    hits: list[dict] | None = None,
-    name: str | None = None,
-    swing: float = 0.0,
-    humanize: float = 0.0,
-    timing_jitter_ms: float | None = None,
-    velocity_jitter: float | None = None,
-    seed: int | None = None,
-    sync: Literal["auto", "grid", "import"] = "auto",
+    slot: Annotated[int, Field(description="Clip Launcher slot index (>= 0).", ge=0)],
+    track_name: Annotated[str | None, Field(description="Track name selector; omit to use track_index or default drum track.")] = None,
+    track_index: Annotated[int | None, Field(description="Track index selector.", ge=0)] = None,
+    overwrite: Annotated[bool, Field(description="Replace an existing clip in the slot; a snapshot is saved first.")] = False,
+    mode: Annotated[Literal["replace", "merge"], Field(description="replace clears the slot clip; merge adds notes (grid sync only).")] = "replace",
+    step_beats: Annotated[float, Field(description="Grid step duration in quarter-note beats: 0.25=16ths, 0.5=8ths. Default 0.25.", gt=0)] = 0.25,
+    length_beats: Annotated[float | None, Field(description="Loop length in beats; derived from grid/hits when omitted.")] = None,
+    grid: Annotated[dict[str, str] | None, Field(description="Pad name -> step string. Chars: '.'/'-' rest, 'X'=1.0, 'x'=0.8, 'o'=0.6, 'g'=0.3, '1'-'9'=n/9; '|'/' ' ignored. Example: {'606 Kick':'x...x...x...x...','606 Snare':'....x.......x...'}.")] = None,
+    hits: Annotated[list[dict] | None, Field(description="List of hit objects. Each: key int 0..127 OR pad/pad_name str (kit pad name); step float >=0 (in step_beats units) OR startBeats/start_beats/beat float >=0 (absolute beats); velocity float 0..1 (or int 1..127, default 0.8); durationBeats/duration_beats/duration float >0 beats (default step_beats); optional chance float 0..1 and muted bool. Example line 1: [{'pad':'606 Kick','step':0,'velocity':0.9,'durationBeats':0.25}]. Example line 2: [{'pad_name':'606 Snare','startBeats':1.0,'velocity':0.8}].")] = None,
+    name: Annotated[str | None, Field(description="Clip name; setting a name forces the .bwmcp import path.")] = None,
+    swing: Annotated[float, Field(description="Legacy swing fraction of swing_grid_beats added to odd subdivisions (0.2 = +20% of grid step). Prefer swing_percent for musical 50..75% swing; do not combine with swing_percent.")] = 0.0,
+    humanize: Annotated[float, Field(description="Humanize shorthand: adds timing jitter (humanize*10 ms) and velocity jitter (humanize*0.12).")] = 0.0,
+    timing_jitter_ms: Annotated[float | None, Field(description="Random ± timing jitter in milliseconds.")] = None,
+    velocity_jitter: Annotated[float | None, Field(description="Random ± velocity jitter in normalized 0..1 units.")] = None,
+    seed: Annotated[int | None, Field(description="Deterministic RNG seed for jitter.")] = None,
+    sync: Annotated[Literal["auto", "grid", "import"], Field(description="auto = grid unless micro-timing/name is present; grid = /v1/clip/grid only (rejects micro-timing); import = .bwmcp import (undoable, preserves micro-timing).")] = "auto",
+    focus_launcher: Annotated[bool, Field(description="Show Clip Launcher, select track/slot, and open Detail Editor (default true).")] = True,
+    swing_grid_beats: Annotated[float | None, Field(description="Swing subdivision grid in beats: 0.5 = 8th-note pairs (1-beat pair), 0.25 = 16th-note pairs (0.5-beat pair). Default 0.5 for swing_percent, else step_beats.", gt=0)] = None,
+    swing_percent: Annotated[float | None, Field(description="Musical swing percent 50..75: 50=straight, 56=offbeat at 0.56 of the pair (8ths with swing_grid_beats=0.5 => 0.0, 0.56, 1.0, 1.56), 66.7=triplet. Do not combine with swing.", ge=50, le=75)] = None,
+    per_pad: Annotated[dict | None, Field(description="Per-pad timing offsets in ms keyed by pad key or kit pad name; value is number ms or {'timing_offset_ms': number}. Example: {'606 Snare': 14}. Nonzero offsets force the .bwmcp import path.")] = None,
 ) -> str:
     try:
         result = bitwig.write_drum_pattern(
@@ -619,6 +914,10 @@ def write_drum_pattern(
             velocity_jitter=velocity_jitter,
             seed=seed,
             sync=sync,
+            focus_launcher=focus_launcher,
+            swing_grid_beats=swing_grid_beats,
+            swing_percent=swing_percent,
+            per_pad=per_pad,
         )
         return _pretty(result)
     except Exception as e:
@@ -635,6 +934,7 @@ def import_clip(
     track_name: str | None = None,
     track_index: int | None = None,
     overwrite: bool = False,
+    focus_launcher: bool = True,
 ) -> str:
     try:
         return _pretty(
@@ -644,6 +944,7 @@ def import_clip(
                 track_name=track_name,
                 track_index=track_index,
                 overwrite=overwrite,
+                focus_launcher=focus_launcher,
             )
         )
     except Exception as e:
@@ -689,6 +990,7 @@ def transport(
     track_name: str | None = None,
     track_index: int | None = None,
     slot: int | None = None,
+    focus_launcher: bool | None = None,
 ) -> str:
     try:
         return _pretty(
@@ -700,6 +1002,7 @@ def transport(
                 track_name=track_name,
                 track_index=track_index,
                 slot=slot,
+                focus_launcher=focus_launcher,
             )
         )
     except Exception as e:
@@ -1310,40 +1613,51 @@ def read_clip_notes(
 @mcp.tool(
     title="Adjust drum pattern timing/velocity/duration",
     description=(
-        "Transform a pattern clip's notes: quantize (grid + strength), timing offset (beats/ms), "
-        "swing, humanize (ms/velocity), velocity scale/offset/gamma, duration scale/offset/fixed, "
-        "and per-pad overrides by pad key or kit pad name (e.g. {'acoustic-snare': "
-        "{'timing_offset_ms': 6, 'quantize_grid_beats': 0}}). Order per note: quantize -> "
-        "offset -> swing -> humanize -> velocity -> duration. dry_run=true returns the plan "
-        "without writing. Writes via .bwmcp import (micro-timing preserved, snapshot saved, "
-        "Bitwig Undo applies)."
+        "Transform every note in a pattern clip: quantize -> timing offset -> swing -> humanize -> "
+        "velocity -> duration. Fields: timing_offset_ms (milliseconds) and timing_offset_beats "
+        "(absolute beats) shift notes; quantize_grid_beats (>0 beats; null/0 disables) with "
+        "quantize_strength (0..1); swing is a legacy fraction of swing_grid_beats added to odd "
+        "subdivisions (e.g. swing=0.2, swing_grid_beats=0.25 moves odd 16ths +0.05 beats; for "
+        "musical 56% 8th swing use swing=0.12, swing_grid_beats=0.5 -> offbeat 8ths move 0.5 to "
+        "0.56). swing_grid_beats default 0.25 (16ths); use 0.5 for 8th-note pairs. humanize_ms / "
+        "humanize_velocity add random jitter; velocity_scale/offset/gamma and "
+        "duration_scale/duration_beats/duration_offset_beats adjust dynamics/length.\n"
+        "per_pad: object mapping a pad key or kit pad name to a transform object using the same "
+        "fields (timing_offset_ms, timing_offset_beats, quantize_grid_beats, quantize_strength, "
+        "swing, swing_grid_beats, velocity_scale/offset/gamma, duration_scale/duration_beats/"
+        "duration_offset_beats, drop). Example line 1: per_pad={'606 Snare': "
+        "{'timing_offset_ms': 14, 'quantize_grid_beats': 0}}. Example line 2: "
+        "adjust_drum_pattern(slot=0, swing=0.12, swing_grid_beats=0.5, "
+        "per_pad={'606 Snare': {'timing_offset_ms': 14}}).\n"
+        "dry_run=true returns the plan without writing; otherwise writes via .bwmcp import "
+        "(micro-timing preserved, snapshot saved, Bitwig Undo applies)."
     ),
 )
 def adjust_drum_pattern(
-    slot: int,
-    track_name: str | None = None,
-    track_index: int | None = None,
-    name: str | None = None,
-    timing_offset_ms: float = 0.0,
-    timing_offset_beats: float = 0.0,
-    quantize_grid_beats: float | None = None,
-    quantize_strength: float = 1.0,
-    swing: float = 0.0,
-    swing_grid_beats: float = 0.25,
-    humanize_ms: float = 0.0,
-    humanize_velocity: float = 0.0,
-    velocity_scale: float = 1.0,
-    velocity_offset: float = 0.0,
-    velocity_gamma: float = 1.0,
-    duration_scale: float = 1.0,
-    duration_beats: float | None = None,
-    duration_offset_beats: float = 0.0,
-    per_pad: dict | None = None,
-    length_beats: float | None = None,
-    seed: int | None = None,
-    dry_run: bool = False,
-    verify: bool = True,
-    max_report: int = 20,
+    slot: Annotated[int, Field(description="Clip Launcher slot index (>= 0).", ge=0)],
+    track_name: Annotated[str | None, Field(description="Track name selector; omit to use track_index or default drum track.")] = None,
+    track_index: Annotated[int | None, Field(description="Track index selector.")] = None,
+    name: Annotated[str | None, Field(description="Optional new clip name.")] = None,
+    timing_offset_ms: Annotated[float, Field(description="Shift every note by this many milliseconds (+/-).")] = 0.0,
+    timing_offset_beats: Annotated[float, Field(description="Shift every note by absolute beat offset (+/-).")] = 0.0,
+    quantize_grid_beats: Annotated[float | None, Field(description="Quantize grid in beats (>0; null/0 disables).")] = None,
+    quantize_strength: Annotated[float, Field(description="Quantize strength 0..1 (1=full snap).", ge=0, le=1)] = 1.0,
+    swing: Annotated[float, Field(description="Legacy swing fraction of swing_grid_beats added to odd subdivisions: offset = swing * swing_grid_beats beats. E.g. swing=0.12, swing_grid_beats=0.5 moves offbeat 8ths from 0.5 to 0.56 (56% swing); swing=0.2, swing_grid_beats=0.25 moves odd 16ths +0.05 beats.")] = 0.0,
+    swing_grid_beats: Annotated[float, Field(description="Swing subdivision grid in beats: 0.5 for 8th-note pairs, 0.25 for 16th-note pairs. Default 0.25.")] = 0.25,
+    humanize_ms: Annotated[float, Field(description="Random ± timing jitter in milliseconds.")] = 0.0,
+    humanize_velocity: Annotated[float, Field(description="Random ± velocity jitter in 0..1 units.")] = 0.0,
+    velocity_scale: Annotated[float, Field(description="Multiply note velocities by this factor.")] = 1.0,
+    velocity_offset: Annotated[float, Field(description="Add this amount to note velocities.")] = 0.0,
+    velocity_gamma: Annotated[float, Field(description="Velocity gamma curve (>0).")] = 1.0,
+    duration_scale: Annotated[float, Field(description="Multiply note durations by this factor.")] = 1.0,
+    duration_beats: Annotated[float | None, Field(description="Set all note durations to this many beats (>0).")] = None,
+    duration_offset_beats: Annotated[float, Field(description="Add this many beats to every duration.")] = 0.0,
+    per_pad: Annotated[dict | None, Field(description="Per-pad transform overrides keyed by pad key or kit pad name; value is an object of transform fields: timing_offset_ms, timing_offset_beats, quantize_grid_beats, quantize_strength, swing, swing_grid_beats, velocity_scale, velocity_offset, velocity_gamma, duration_scale, duration_beats, duration_offset_beats, drop. Example: {'606 Snare': {'timing_offset_ms': 14, 'quantize_grid_beats': 0}}.")] = None,
+    length_beats: Annotated[float | None, Field(description="Clip loop length in beats; preserves current length when omitted.")] = None,
+    seed: Annotated[int | None, Field(description="Deterministic RNG seed for humanize jitter.")] = None,
+    dry_run: Annotated[bool, Field(description="Return the planned changes without writing.")] = False,
+    verify: Annotated[bool, Field(description="Read back and verify notes after writing.")] = True,
+    max_report: Annotated[int, Field(description="Maximum number of change records to include.")] = 20,
 ) -> str:
     return _guarded(
         pattern_edit.adjust_drum_pattern,

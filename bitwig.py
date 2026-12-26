@@ -19,7 +19,7 @@ from pathlib import Path
 
 from bitwig_core_mcp import core as bitwig_core
 from bitwig_core_mcp.bridge import BridgeError, bridge_health as _core_bridge_health, bridge_request
-from bitwig_core_mcp.paths import atomic_write_json
+from bitwig_core_mcp.paths import atomic_write_json, installed_package_roots
 
 from common import resolve_audio_path
 
@@ -36,6 +36,8 @@ SNAPSHOT_STEP_SIZE = 0.0625  # 1/64 beat; 8192 steps cover 512 beats at 4/4
 MAX_SNAPSHOT_STEPS = 8192
 GRID_CANONICAL_STEP = 0.0625
 MAX_GRID_STEPS = 8192
+
+DRUM_MACHINE_DEVICE_ID = "8ea97e45-0255-40fd-bc7e-94419741e9d1"
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +130,29 @@ def _normalize_name(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", s.lower())
 
 
+_FOCUS_FIELDS = (
+    "focusLauncher",
+    "clipLauncherVisible",
+    "timelineVisible",
+    "trackSelectedInEditor",
+    "trackSelectedInMixer",
+    "slotSelected",
+    "slotIsSelected",
+    "slotShownInEditor",
+    "detailEditorVisible",
+    "focusedTrack",
+    "focusedSlot",
+    "playbackRoute",
+    "isPlaying",
+    "isPlaybackQueued",
+    "focusWarnings",
+)
+
+
+def _focus_fields(res: dict) -> dict:
+    return {k: res[k] for k in _FOCUS_FIELDS if k in res}
+
+
 def _pad_list(pads: list[dict]) -> str:
     return ", ".join(f"{p['key']} {p['name']}" for p in pads)
 
@@ -173,6 +198,21 @@ def format_kit(kit: dict) -> str:
         "",
         "Pads (key == MIDI note; kit layout differs from General MIDI — use these names or keys):",
     ]
+    bank_start = kit.get("padBankStart")
+    bank_end = kit.get("padBankEnd")
+    scroll = kit.get("padScrollPosition")
+    if bank_start is not None and bank_end is not None:
+        ui_note = ""
+        if kit.get("uiPadWidgetFound"):
+            ui_note = (
+                f"; UI pad-grid bank focused at scroll {kit.get('uiPadScrollAfter')} "
+                f"(bankFocused={str(bool(kit.get('uiPadBankFocused'))).lower()})"
+            )
+        lines.insert(
+            2,
+            f"  (Drum Machine pad view: keys {bank_start}..{bank_end}; scrollPosition {scroll}; "
+            f"absolute MIDI keys are independent of the visible bank{ui_note})",
+        )
     pads = kit.get("pads", [])
     name_w = max([6] + [len(p["name"]) for p in pads])
     lines.append(f"  {'key':<4} {'name':<{name_w}} mute  solo  volume / displayed        pan / displayed")
@@ -230,18 +270,26 @@ def launch_clip(
     slot: int,
     track_name: str | None = None,
     track_index: int | None = None,
+    focus_launcher: bool = True,
 ) -> dict:
     """Canonical structured clip-launch wrapper for bitwig-mcp-core/v0."""
     return bitwig_core.launch_clip(
-        slot, track_name, track_index, default_track=DEFAULT_TRACK
+        slot,
+        track_name,
+        track_index,
+        default_track=DEFAULT_TRACK,
+        focus_launcher=focus_launcher,
     )
 
 
 def launch_scene(
     scene_index: int | None = None,
     scene_name: str | None = None,
+    focus_launcher: bool = True,
 ) -> dict:
-    return bitwig_core.launch_scene(scene_index=scene_index, scene_name=scene_name)
+    return bitwig_core.launch_scene(
+        scene_index=scene_index, scene_name=scene_name, focus_launcher=focus_launcher
+    )
 
 
 def read_clip(
@@ -274,6 +322,7 @@ def write_clip(
     mode: str = "replace",
     name: str | None = None,
     length_beats: float | None = None,
+    focus_launcher: bool = True,
 ) -> dict:
     return bitwig_core.write_clip(
         slot,
@@ -285,6 +334,7 @@ def write_clip(
         name=name,
         length_beats=length_beats,
         default_track=DEFAULT_TRACK,
+        focus_launcher=focus_launcher,
     )
 
 
@@ -326,14 +376,174 @@ def set_device_param(
     )
 
 
+# ---------------------------------------------------------------------------
+# Factory Drum Machine kit preset discovery / resolution
+# ---------------------------------------------------------------------------
+
+def _preset_header_is_drum_machine(path: Path) -> bool:
+    """True when an uncompressed .bwpreset header declares the Drum Machine device."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return False
+    if not head.startswith(b"BtWg"):
+        return False
+    marker = b"device_id"
+    idx = head.find(marker)
+    if idx < 0:
+        return False
+    uuid_pos = head.find(DRUM_MACHINE_DEVICE_ID.encode("ascii"), idx)
+    return 0 <= uuid_pos - idx < 256
+
+
+def _kit_name_from_path(path: Path) -> str:
+    name = path.name
+    if name.lower().endswith(".bwpreset"):
+        name = name[: -len(".bwpreset")]
+    return name.strip()
+
+
+def _is_classic_drum_pack(path: Path) -> bool:
+    return any("classic drum machines" in part.lower() for part in path.parts)
+
+
+def _discover_drum_kits() -> list[dict]:
+    candidates: list[dict] = []
+    for root_rank, root in enumerate(installed_package_roots()):
+        if not root.is_dir():
+            continue
+        try:
+            presets = sorted(root.rglob("*.bwpreset"))
+        except OSError:
+            continue
+        for path in presets:
+            validated = _preset_header_is_drum_machine(path)
+            # Newer package presets may be compressed and cannot be header-validated;
+            # only accept those inside the factory Classic Drum Machines pack.
+            if not validated and not _is_classic_drum_pack(path):
+                continue
+            try:
+                rel = path.relative_to(root)
+            except ValueError:
+                rel = path
+            name = _kit_name_from_path(path)
+            if not name:
+                continue
+            candidates.append(
+                {
+                    "name": name,
+                    "path": str(path),
+                    "pack": "Classic Drum Machines" if _is_classic_drum_pack(path) else (path.parent.name or ""),
+                    "validated": validated,
+                    "source": str(rel.parent),
+                    "_rank": root_rank,
+                }
+            )
+    # Prefer header-validated (uncompressed) presets, then newer package roots.
+    candidates.sort(key=lambda k: (0 if k["validated"] else 1, k["_rank"], k["path"]))
+    seen: set[str] = set()
+    kits: list[dict] = []
+    for item in candidates:
+        norm = _normalize_name(item["name"])
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        kits.append({k: v for k, v in item.items() if not k.startswith("_")})
+    kits.sort(key=lambda k: k["name"].lower())
+    return kits
+
+
+def list_drum_kits(query: str | None = None) -> dict:
+    """List factory Drum Machine kit presets (.bwpreset) installed in Bitwig packages."""
+    if query is not None and not isinstance(query, str):
+        raise BridgeError("query must be a string.", 400, "bad_request")
+    kits = _discover_drum_kits()
+    q = (query or "").strip().lower()
+    if q:
+        qn = _normalize_name(q)
+        kits = [
+            k
+            for k in kits
+            if q in k["name"].lower()
+            or q in k["path"].lower()
+            or (qn and qn in _normalize_name(k["name"]))
+        ]
+    return bitwig_core.canonical_ok(
+        {
+            "query": query,
+            "count": len(kits),
+            "kits": kits,
+        }
+    )
+
+
+def resolve_drum_kit(preset_name: str) -> dict:
+    """Resolve one Drum Machine kit preset by exact name, path, or unique prefix/substring."""
+    if not isinstance(preset_name, str) or not preset_name.strip():
+        raise BridgeError("preset_name is required.", 400, "bad_request")
+    raw = preset_name.strip()
+    direct = Path(raw).expanduser()
+    if direct.is_file():
+        if direct.name.lower().endswith(".bwpreset") and (
+            _preset_header_is_drum_machine(direct) or _is_classic_drum_pack(direct)
+        ):
+            return {
+                "name": _kit_name_from_path(direct),
+                "path": str(direct.resolve()),
+                "pack": direct.parent.name,
+                "validated": _preset_header_is_drum_machine(direct),
+            }
+        raise BridgeError(
+            f"'{raw}' is not a Drum Machine kit preset (.bwpreset).",
+            404,
+            "preset_not_found",
+        )
+
+    kits = _discover_drum_kits()
+    wanted = raw.lower()
+    wanted_norm = _normalize_name(raw)
+    hits = [
+        k
+        for k in kits
+        if k["name"].lower() == wanted or Path(k["path"]).name.lower() == wanted
+    ]
+    if not hits and wanted_norm:
+        hits = [k for k in kits if _normalize_name(k["name"]).startswith(wanted_norm)]
+    if not hits and wanted_norm:
+        hits = [k for k in kits if wanted_norm in _normalize_name(k["name"])]
+    if not hits:
+        available = ", ".join(k["name"] for k in kits[:12])
+        raise BridgeError(
+            f"Drum Machine kit preset '{raw}' was not found. Use list_drum_kits to list kits"
+            + (f". Available: {available}" if available else "."),
+            404,
+            "preset_not_found",
+        )
+    if len(hits) > 1:
+        candidates = "; ".join(f"{k['name']} ({k['path']})" for k in hits)
+        raise BridgeError(
+            f"Drum Machine kit preset '{raw}' is ambiguous ({len(hits)} matches): {candidates}",
+            409,
+            "ambiguous_preset",
+        )
+    return hits[0]
+
+
 def assign_drum_machine(
     track_name: str | None = None,
     track_index: int | None = None,
     position: str = "end",
     device_index: int | None = None,
     device_name: str | None = None,
+    preset: str | None = None,
+    kit_name: str | None = None,
 ) -> dict:
-    """Insert a Drum Machine device on an instrument track at the requested chain position."""
+    """Insert a Drum Machine device on an instrument track at the requested chain position.
+
+    When preset/kit_name is supplied, loads that factory Drum Machine kit .bwpreset
+    directly (with populated pads returned) instead of inserting an empty init rack.
+    """
     pos = (position or "end").strip().lower()
     if pos not in ("start", "end", "before", "after", "replace"):
         raise BridgeError(
@@ -352,13 +562,26 @@ def assign_drum_machine(
             400,
             "bad_request",
         )
+    preset_ref: dict | None = None
+    preset_arg = preset if preset is not None else kit_name
+    if preset is not None and kit_name is not None:
+        if not (isinstance(preset, str) and isinstance(kit_name, str)) or preset.strip().lower() != kit_name.strip().lower():
+            raise BridgeError("Pass either preset or kit_name, not both.", 400, "bad_request")
+    if preset_arg is not None:
+        if not isinstance(preset_arg, str) or not preset_arg.strip():
+            raise BridgeError(
+                "preset must be a non-empty kit name or .bwpreset path.", 400, "bad_request"
+            )
+        preset_ref = resolve_drum_kit(preset_arg)
     track, _ = resolve_track(track_name, track_index)
     body: dict = {"trackIndex": track["index"], "position": pos}
     if device_index is not None:
         body["deviceIndex"] = int(device_index)
     if device_name is not None and device_name.strip():
         body["deviceName"] = device_name.strip()
-    res = bridge_request("POST", "/v1/track/drum-machine", body=body, timeout=30)
+    if preset_ref is not None:
+        body["presetPath"] = preset_ref["path"]
+    res = bridge_request("POST", "/v1/track/drum-machine", body=body, timeout=50)
     track_out = res.get("track") or {
         "index": track["index"],
         "name": track["name"],
@@ -372,15 +595,118 @@ def assign_drum_machine(
         "hasDrumPads": True,
         "position": None,
     }
-    return bitwig_core.canonical_ok(
-        {
-            "track": track_out,
-            "device": device,
-            "position": res.get("position", pos),
-            "undoLabel": res.get("undoLabel"),
-        },
-        verification="verified" if device.get("index") is not None else "acknowledged",
+    data: dict = {
+        "track": track_out,
+        "device": device,
+        "deviceIndex": res.get("deviceIndex", device.get("index")),
+        "position": res.get("position", pos),
+        "undoLabel": res.get("undoLabel"),
+    }
+    bridge_verified: bool | None = None
+    if preset_ref is not None:
+        pads = res.get("pads") or []
+        bridge_verified = bool(res.get("verified", False))
+        data.update(
+            {
+                "preset": {
+                    "name": res.get("presetName") or preset_ref.get("name"),
+                    "path": res.get("presetPath") or preset_ref.get("path"),
+                    "pack": preset_ref.get("pack", ""),
+                },
+                "pads": pads,
+                "padMap": {str(p.get("key")): p.get("name", "") for p in pads},
+                "padCount": res.get("padCount", len(pads)),
+                "padScrollPosition": res.get("padScrollPosition"),
+                "bankStart": res.get("bankStart"),
+                "bankEnd": res.get("bankEnd"),
+                "padBankSize": res.get("padBankSize"),
+                "settled": res.get("settled"),
+                "uiPadWidgetFound": res.get("uiPadWidgetFound"),
+                "uiPadBankFocused": res.get("uiPadBankFocused"),
+                "uiPadScrollBefore": res.get("uiPadScrollBefore"),
+                "uiPadScrollAfter": res.get("uiPadScrollAfter"),
+                "uiFocusError": res.get("uiFocusError"),
+                "devicePanelVisible": res.get("devicePanelVisible"),
+                "devicePanelKnown": res.get("devicePanelKnown"),
+                "panelUiError": res.get("panelUiError"),
+                "warnings": res.get("warnings") or [],
+            }
+        )
+    verified = device.get("index") is not None and (
+        bridge_verified if preset_ref is not None else True
     )
+    return bitwig_core.canonical_ok(
+        data,
+        verification="verified" if verified else "acknowledged",
+    )
+
+
+def load_drum_kit_preset(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    preset_name: str | None = None,
+    kit_name: str | None = None,
+    position: str | None = None,
+    device_index: int | None = None,
+    device_name: str | None = None,
+) -> dict:
+    """Load a factory Drum Machine kit preset, replacing an existing Drum Machine by default."""
+    if preset_name is not None and kit_name is not None:
+        if not (isinstance(preset_name, str) and isinstance(kit_name, str)) or preset_name.strip().lower() != kit_name.strip().lower():
+            raise BridgeError("Pass either preset_name or kit_name, not both.", 400, "bad_request")
+    ref = preset_name if preset_name is not None else kit_name
+    if ref is None or not isinstance(ref, str) or not ref.strip():
+        raise BridgeError(
+            "preset_name is required; use list_drum_kits to discover factory kits.",
+            400,
+            "bad_request",
+        )
+    kit = resolve_drum_kit(ref)
+    track, _ = resolve_track(track_name, track_index)
+
+    pos = position.strip().lower() if isinstance(position, str) and position.strip() else None
+    if pos is not None and pos not in ("start", "end", "before", "after", "replace"):
+        raise BridgeError(
+            "position must be start, end, before, after, or replace.", 400, "bad_request"
+        )
+    dev_idx = device_index
+    dev_name = device_name
+    if pos is None or (pos == "replace" and dev_idx is None and not (
+        isinstance(dev_name, str) and dev_name.strip()
+    )):
+        try:
+            dev_res = bitwig_core.list_devices(track_index=track["index"])
+            devices = (dev_res.get("data") or {}).get("devices") or []
+        except Exception:  # noqa: BLE001
+            devices = []
+        drums = [d for d in devices if d.get("hasDrumPads")]
+        if pos is None:
+            if drums:
+                pos = "replace"
+                dev_idx = int(drums[0]["index"])
+                dev_name = None
+            else:
+                pos = "end"
+        elif pos == "replace":
+            if not drums:
+                raise BridgeError(
+                    f"No existing Drum Machine to replace on track '{track['name']}'; omit position to append.",
+                    409,
+                    "precondition_failed",
+                )
+            dev_idx = int(drums[0]["index"])
+            dev_name = None
+    result = assign_drum_machine(
+        track_name=track["name"],
+        track_index=track["index"],
+        position=pos or "end",
+        device_index=dev_idx,
+        device_name=dev_name,
+        preset=kit["path"],
+    )
+    data = result.get("data") or {}
+    data["kit"] = {"name": kit["name"], "path": kit["path"], "pack": kit.get("pack", "")}
+    return result
 
 
 def load_sample_to_pad(
@@ -420,6 +746,8 @@ def load_sample_to_pad(
         if pad_name is not None and pad_name.strip():
             resolved_key = int(resolve_pad(kit_pads, pad_name)["key"])
         else:
+            # Default to the C1 bank (36..51) first, then the remaining C1-and-up banks
+            # (52..127), and finally keys below C1 (0..35).
             free_keys = [
                 k
                 for k in list(range(36, 128)) + list(range(0, 36))
@@ -441,8 +769,11 @@ def load_sample_to_pad(
     }
     if expected_name is not None:
         body["expectedName"] = expected_name
-    res = bridge_request("POST", "/v1/track/drum-pad/sample", body=body, timeout=30)
+    res = bridge_request("POST", "/v1/track/drum-pad/sample", body=body, timeout=45)
     verified = bool(res.get("verified", False))
+    pad_created = res.get("padCreated")
+    if pad_created is None:
+        pad_created = (not bool(res.get("padExistedBefore"))) and bool(res.get("padExistsAfter"))
     return bitwig_core.canonical_ok(
         {
             "track": {
@@ -451,13 +782,25 @@ def load_sample_to_pad(
                 "type": track.get("type", ""),
             },
             "padKey": res.get("padKey", resolved_key),
+            "bankStart": res.get("bankStart"),
+            "bankEnd": res.get("bankEnd"),
+            "padScrollPosition": res.get("padScrollPosition"),
+            "padFocused": res.get("padFocused"),
+            "deviceFocused": res.get("deviceFocused"),
+            "uiPadWidgetFound": res.get("uiPadWidgetFound"),
+            "uiPadBankFocused": res.get("uiPadBankFocused"),
+            "uiPadScrollBefore": res.get("uiPadScrollBefore"),
+            "uiPadScrollAfter": res.get("uiPadScrollAfter"),
+            "devicePanelVisible": res.get("devicePanelVisible"),
+            "devicePanelKnown": res.get("devicePanelKnown"),
+            "panelUiError": res.get("panelUiError"),
             "pad": res.get("pad"),
             "samplePath": res.get("samplePath", str(resolved_sample)),
             "oldPadName": res.get("nameBefore"),
             "newPadName": res.get("nameAfter"),
             "sampleNameBefore": res.get("sampleNameBefore"),
             "sampleNameAfter": res.get("sampleNameAfter"),
-            "padCreated": (not bool(res.get("padExistedBefore"))) and bool(res.get("padExistsAfter")),
+            "padCreated": bool(pad_created),
             "overwrite": res.get("overwrite", overwrite),
             "devicesBefore": res.get("devicesBefore"),
             "devicesAfter": res.get("devicesAfter"),
@@ -472,6 +815,309 @@ def inspect_drum_kit(track_name: str | None = None, track_index: int | None = No
     track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
     kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
     return format_kit(kit)
+
+
+def focus_drum_kit(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+) -> dict:
+    """Bring the played/selected Drum Machine pad bank into the Bitwig window."""
+    if pad_key is not None:
+        if isinstance(pad_key, bool) or not isinstance(pad_key, int) or not (0 <= pad_key <= 127):
+            raise BridgeError("pad_key must be an integer 0..127.", 400, "bad_request")
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    body: dict = {"trackIndex": track["index"]}
+    if pad_key is not None:
+        body["padKey"] = int(pad_key)
+    res = bridge_request("POST", "/v1/kit/focus", body=body, timeout=25)
+    return bitwig_core.canonical_ok(
+        {
+            "track": {"index": track["index"], "name": track["name"]},
+            "padKey": res.get("padKey"),
+            "bankStart": res.get("bankStart"),
+            "bankEnd": res.get("bankEnd"),
+            "padScrollPosition": res.get("padScrollPosition"),
+            "trackSelectedInEditor": res.get("trackSelectedInEditor"),
+            "deviceSelectedInEditor": res.get("deviceSelectedInEditor"),
+            "padSelectedInEditor": res.get("padSelectedInEditor"),
+            "uiPadWidgetFound": res.get("uiPadWidgetFound"),
+            "uiPadBankFocused": res.get("uiPadBankFocused"),
+            "uiPadScrollBefore": res.get("uiPadScrollBefore"),
+            "uiPadScrollAfter": res.get("uiPadScrollAfter"),
+            "uiPadVisibleColumns": res.get("uiPadVisibleColumns"),
+            "uiPadVisibleRows": res.get("uiPadVisibleRows"),
+            "uiFocusError": res.get("uiFocusError") or "",
+            "devicePanelVisible": res.get("devicePanelVisible"),
+            "devicePanelKnown": res.get("devicePanelKnown"),
+            "panelUiError": res.get("panelUiError") or "",
+        },
+        verification="verified" if res.get("verified") else "acknowledged",
+    )
+
+
+def scroll_drum_pad_bank(
+    track_name: str | None = None,
+    track_index: int | None = None,
+    pad_key: int | None = None,
+    bank_start: int | None = None,
+) -> dict:
+    """Scroll the visible 16-pad Drum Machine bank to a pad/bank and focus the UI."""
+    if pad_key is not None:
+        if isinstance(pad_key, bool) or not isinstance(pad_key, int) or not (0 <= pad_key <= 127):
+            raise BridgeError("pad_key must be an integer 0..127.", 400, "bad_request")
+    if bank_start is not None:
+        if isinstance(bank_start, bool) or not isinstance(bank_start, int) or not (0 <= bank_start <= 112):
+            raise BridgeError("bank_start must be an integer 0..112.", 400, "bad_request")
+    if pad_key is None and bank_start is None:
+        raise BridgeError("pad_key or bank_start is required.", 400, "bad_request")
+    track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
+    body: dict = {"trackIndex": track["index"]}
+    if pad_key is not None:
+        body["padKey"] = int(pad_key)
+    if bank_start is not None:
+        body["bankStart"] = int(bank_start)
+    res = bridge_request("POST", "/v1/track/drum-pad/scroll", body=body, timeout=25)
+    return bitwig_core.canonical_ok(
+        {
+            "track": {"index": track["index"], "name": track["name"]},
+            "padScrollPosition": res.get("padScrollPosition"),
+            "bankStart": res.get("bankStart"),
+            "bankEnd": res.get("bankEnd"),
+            "padBankSize": res.get("padBankSize"),
+            "settled": bool(res.get("settled")),
+            "pads": res.get("pads") or [],
+            "uiPadWidgetFound": res.get("uiPadWidgetFound"),
+            "uiPadBankFocused": res.get("uiPadBankFocused"),
+            "uiPadScrollBefore": res.get("uiPadScrollBefore"),
+            "uiPadScrollAfter": res.get("uiPadScrollAfter"),
+            "uiPadVisibleColumns": res.get("uiPadVisibleColumns"),
+            "uiPadVisibleRows": res.get("uiPadVisibleRows"),
+            "uiFocusError": res.get("uiFocusError") or "",
+            "devicePanelVisible": res.get("devicePanelVisible"),
+            "devicePanelKnown": res.get("devicePanelKnown"),
+            "panelUiError": res.get("panelUiError") or "",
+        },
+        verification="verified" if res.get("settled") else "acknowledged",
+    )
+
+
+def get_pad_triggers(pad_key: int | None = None, clear: bool = False) -> dict:
+    """Read (and optionally clear) the Drum Machine note-on trigger latch."""
+    if pad_key is not None:
+        if isinstance(pad_key, bool) or not isinstance(pad_key, int) or not (0 <= pad_key <= 127):
+            raise BridgeError("pad_key must be an integer 0..127.", 400, "bad_request")
+    if not isinstance(clear, bool):
+        raise BridgeError("clear must be a boolean.", 400, "bad_request")
+    query: dict = {}
+    if pad_key is not None:
+        query["padKey"] = int(pad_key)
+    if clear:
+        query["clear"] = "true"
+    res = bridge_request("GET", "/v1/track/drum-pad/triggers", query=query, timeout=10)
+    return bitwig_core.canonical_ok(
+        {
+            "triggered": bool(res.get("triggered")),
+            "padKey": res.get("padKey"),
+            "count": int(res.get("count", 0) or 0),
+            "lastVelocity": res.get("lastVelocity"),
+            "lastAgeMs": res.get("lastAgeMs"),
+            "clear": bool(res.get("clear", clear)),
+            "triggers": res.get("triggers") or [],
+        }
+    )
+
+
+def _panel_details(res: dict) -> dict:
+    details = {}
+    for key, val in (res.get("panels") or {}).items():
+        v = val or {}
+        details[key] = {
+            "visible": v.get("visible"),
+            "known": bool(v.get("known")),
+            "name": v.get("name") or "",
+            "className": v.get("className") or "",
+            "error": v.get("error") or "",
+        }
+    return details
+
+
+def get_view_context() -> dict:
+    """Read whether the Clip Launcher and Arranger timeline views are visible."""
+    res = bridge_request("GET", "/v1/view/context", timeout=10)
+    return bitwig_core.canonical_ok(
+        {
+            "context": res.get("context"),
+            "clipLauncherVisible": res.get("clipLauncherVisible"),
+            "timelineVisible": res.get("timelineVisible"),
+            "panelLayout": res.get("panelLayout"),
+            "displayProfile": res.get("displayProfile"),
+        },
+        verification="verified" if res.get("ok") else "acknowledged",
+    )
+
+
+def set_view_context(
+    context: str | None = None,
+    clip_launcher: bool | None = None,
+    timeline: bool | None = None,
+    layout: str | None = None,
+    track_name: str | None = None,
+    track_index: int | None = None,
+    slot: int | None = None,
+) -> dict:
+    """Switch Bitwig cleanly between the Clip Launcher and Arranger views."""
+    body: dict = {}
+    if context is not None:
+        if not isinstance(context, str):
+            raise BridgeError("context must be a string.", 400, "bad_request")
+        cv = context.strip().lower()
+        if cv in ("clip_launcher", "clip", "launcher", "clips", "clip_launcher_view"):
+            cv = "clip_launcher"
+        elif cv in ("arranger", "arrange", "timeline"):
+            cv = "arranger"
+        elif cv in ("both", "split"):
+            cv = "both"
+        else:
+            raise BridgeError(
+                "context must be clip_launcher, arranger, or both.", 400, "bad_request"
+            )
+        body["context"] = cv
+    if clip_launcher is not None:
+        if not isinstance(clip_launcher, bool):
+            raise BridgeError("clip_launcher must be a boolean.", 400, "bad_request")
+        body["clipLauncherVisible"] = clip_launcher
+    if timeline is not None:
+        if not isinstance(timeline, bool):
+            raise BridgeError("timeline must be a boolean.", 400, "bad_request")
+        body["timelineVisible"] = timeline
+    if layout is not None:
+        if not isinstance(layout, str):
+            raise BridgeError("layout must be a string.", 400, "bad_request")
+        lv = layout.strip().lower()
+        if lv not in ("arrange", "mix", "edit"):
+            raise BridgeError("layout must be arrange, mix, or edit.", 400, "bad_request")
+        body["layout"] = lv
+    if track_name is not None or track_index is not None:
+        track, _ = resolve_track(track_name, track_index)
+        body["trackIndex"] = track["index"]
+    if slot is not None:
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+            raise BridgeError("slot must be a non-negative integer.", 400, "bad_request")
+        if "trackIndex" not in body:
+            raise BridgeError(
+                "track_name or track_index is required with slot.", 400, "bad_request"
+            )
+        body["slot"] = int(slot)
+    if not body:
+        raise BridgeError(
+            "context, clip_launcher, timeline, layout, or track/slot focus is required.",
+            400,
+            "bad_request",
+        )
+    res = bridge_request("POST", "/v1/view/context", body=body, timeout=15)
+    return bitwig_core.canonical_ok(
+        {
+            "context": res.get("context"),
+            "requestedContext": body.get("context"),
+            "requestedClipLauncherVisible": res.get("requestedClipLauncherVisible"),
+            "requestedTimelineVisible": res.get("requestedTimelineVisible"),
+            "clipLauncherVisibleBefore": res.get("clipLauncherVisibleBefore"),
+            "timelineVisibleBefore": res.get("timelineVisibleBefore"),
+            "clipLauncherVisible": res.get("clipLauncherVisible"),
+            "timelineVisible": res.get("timelineVisible"),
+            "panelLayoutBefore": res.get("panelLayoutBefore"),
+            "panelLayoutAfter": res.get("panelLayoutAfter"),
+            "displayProfile": res.get("displayProfile"),
+            "trackSelectedInEditor": res.get("trackSelectedInEditor"),
+            "trackSelectedInMixer": res.get("trackSelectedInMixer"),
+            "slotSelected": res.get("slotSelected"),
+            "slotShownInEditor": res.get("slotShownInEditor"),
+            "track": res.get("track"),
+            "slot": res.get("slot"),
+        },
+        verification="verified" if res.get("verified") else "acknowledged",
+    )
+
+
+def get_panels() -> dict:
+    """Read Bitwig panel layout preset and panel visibility toggles."""
+    res = bridge_request("GET", "/v1/panels", timeout=15)
+    panels = {k: (v or {}).get("visible") for k, v in (res.get("panels") or {}).items()}
+    verified = bool(res.get("ok")) and not (res.get("uiPanelsError") or "")
+    return bitwig_core.canonical_ok(
+        {
+            "panelLayout": res.get("panelLayoutAfter"),
+            "displayProfile": res.get("displayProfile"),
+            "panels": panels,
+            "details": _panel_details(res),
+            "uiPanelsWidgetFound": bool(res.get("uiPanelsWidgetFound")),
+            "uiPanelsError": res.get("uiPanelsError") or "",
+        },
+        verification="verified" if verified else "acknowledged",
+    )
+
+
+def set_panels(
+    layout: str | None = None,
+    devices: bool | None = None,
+    inspector: bool | None = None,
+    mixer: bool | None = None,
+    detail_editor: bool | None = None,
+    automation_editor: bool | None = None,
+    browser: bool | None = None,
+    mappings: bool | None = None,
+    onscreen_keyboard: bool | None = None,
+    project: bool | None = None,
+    output_monitoring: bool | None = None,
+    clip_launcher: bool | None = None,
+    arranger: bool | None = None,
+) -> dict:
+    """Set Bitwig panel layout preset and/or explicit panel visibility toggles."""
+    body: dict = {}
+    if layout is not None:
+        lv = str(layout).strip().lower()
+        if lv not in ("arrange", "mix", "edit"):
+            raise BridgeError("layout must be arrange, mix, or edit.", 400, "bad_request")
+        body["layout"] = lv
+    flags = {
+        "devices": devices,
+        "inspector": inspector,
+        "mixer": mixer,
+        "detailEditor": detail_editor,
+        "automationEditor": automation_editor,
+        "browser": browser,
+        "mappings": mappings,
+        "onscreenKeyboard": onscreen_keyboard,
+        "project": project,
+        "outputMonitoring": output_monitoring,
+        "clipLauncher": clip_launcher,
+        "arranger": arranger,
+    }
+    for key, val in flags.items():
+        if val is None:
+            continue
+        if not isinstance(val, bool):
+            raise BridgeError(f"{key} must be a boolean.", 400, "bad_request")
+        body[key] = val
+    if not body:
+        raise BridgeError("layout or at least one panel boolean is required.", 400, "bad_request")
+    res = bridge_request("POST", "/v1/panels", body=body, timeout=20)
+    panels = {k: (v or {}).get("visible") for k, v in (res.get("panels") or {}).items()}
+    return bitwig_core.canonical_ok(
+        {
+            "requestedLayout": res.get("requestedLayout"),
+            "panelLayoutBefore": res.get("panelLayoutBefore"),
+            "panelLayoutAfter": res.get("panelLayoutAfter"),
+            "displayProfile": res.get("displayProfile"),
+            "requestedPanels": res.get("requestedPanels") or {},
+            "panelsBefore": res.get("panelsBefore") or {},
+            "panels": panels,
+            "details": _panel_details(res),
+            "warnings": res.get("warnings") or [],
+        },
+        verification="verified" if res.get("verified") else "acknowledged",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1639,183 @@ def parse_hits(hit_inputs: list[dict], pads: list[dict], step_beats: float) -> l
     return hits
 
 
+def resolve_swing_config(
+    swing: float = 0.0,
+    swing_percent: float | None = None,
+    swing_grid_beats: float | None = None,
+    step_beats: float = 0.25,
+) -> dict:
+    """Normalize swing parameters into one unambiguous configuration.
+
+    ``swing_percent`` is musical swing in 50..75: 50 is straight, 56 places the
+    offbeat at 56% of the pair (e.g. 0.56 beats for 8th-note pairs), 66.7 is
+    triplet. ``swing`` is the legacy fraction of ``swing_grid_beats`` added to
+    odd subdivisions (kept for backwards compatibility).
+    """
+    swing_f = float(swing or 0.0)
+    if not math.isfinite(swing_f):
+        raise BridgeError(
+            "swing must be a finite number (legacy fraction of the swing grid step).",
+            400,
+            "bad_request",
+        )
+    if swing_percent is not None:
+        if isinstance(swing_percent, bool):
+            raise BridgeError(
+                "swing_percent must be a number in 50..75 (50 = straight, 56 = 56% swing, 66.7 = triplet).",
+                400,
+                "bad_request",
+            )
+        sp = float(swing_percent)
+        if not math.isfinite(sp) or sp < 50.0 or sp > 75.0:
+            raise BridgeError(
+                "swing_percent must be in 50..75 (50 = straight, 56 = 56% swing, 66.7 = triplet).",
+                400,
+                "bad_request",
+            )
+        if swing_f > 0:
+            raise BridgeError(
+                "Pass either swing_percent (musical 50..75%) or legacy swing (fraction of grid step), not both.",
+                400,
+                "bad_request",
+            )
+        swg = float(swing_grid_beats) if swing_grid_beats is not None else 0.5
+        if not math.isfinite(swg) or swg <= 0:
+            raise BridgeError(
+                "swing_grid_beats must be > 0 (0.5 for 8th-note swing, 0.25 for 16th-note swing).",
+                400,
+                "bad_request",
+            )
+        return {
+            "mode": "percent",
+            "percent": sp,
+            "fraction": sp / 100.0,
+            "gridBeats": swg,
+            "pairBeats": swg * 2.0,
+            "legacy": 0.0,
+            "active": sp > 50.0,
+        }
+    swg = float(swing_grid_beats) if swing_grid_beats is not None else float(step_beats)
+    if not math.isfinite(swg) or swg <= 0:
+        raise BridgeError(
+            "swing_grid_beats must be > 0 (0.5 for 8th-note swing, 0.25 for 16th-note swing).",
+            400,
+            "bad_request",
+        )
+    return {
+        "mode": "legacy" if swing_f > 0 else "none",
+        "percent": None,
+        "fraction": None,
+        "gridBeats": swg,
+        "pairBeats": swg * 2.0,
+        "legacy": swing_f,
+        "active": swing_f > 0,
+    }
+
+
+def apply_pattern_swing(start_beats: float, swing_config: dict) -> float:
+    """Apply a resolved swing configuration to an absolute start position in beats."""
+    start = float(start_beats)
+    if not swing_config or not swing_config.get("active"):
+        return start
+    grid = float(swing_config.get("gridBeats") or 0.0)
+    if grid <= 0:
+        return start
+    idx = int(round(start / grid))
+    if abs(start - idx * grid) > 1e-6 or idx % 2 == 0:
+        return start
+    if swing_config.get("mode") == "percent":
+        pair = float(swing_config.get("pairBeats") or grid * 2.0)
+        pair_start = math.floor(start / pair + 1e-9) * pair
+        return pair_start + float(swing_config.get("fraction", 0.5)) * pair
+    return start + float(swing_config.get("legacy", 0.0)) * grid
+
+
+def resolve_per_pad_timing_offsets(
+    per_pad: dict | None, pads: list[dict]
+) -> dict[int, float]:
+    """Resolve a per-pad timing-offset map to absolute MIDI key -> milliseconds.
+
+    Keys may be pad keys or kit pad names (``resolve_pad`` rules). Values may be
+    a number in milliseconds or an object with ``timing_offset_ms``.
+    """
+    offsets: dict[int, float] = {}
+    if not per_pad:
+        return offsets
+    if not isinstance(per_pad, dict):
+        raise BridgeError(
+            "per_pad must be an object mapping pad key or kit pad name to timing_offset_ms.",
+            400,
+            "bad_request",
+        )
+    for ref, val in per_pad.items():
+        pad = resolve_pad(pads, ref)
+        key = int(pad["key"])
+        if isinstance(val, bool):
+            raise BridgeError(
+                f"per_pad['{ref}'] must be a number (ms) or {{'timing_offset_ms': number}}.",
+                400,
+                "bad_request",
+            )
+        if isinstance(val, (int, float)):
+            ms = float(val)
+        elif isinstance(val, dict):
+            allowed = {"timing_offset_ms", "timingOffsetMs"}
+            unknown = sorted(set(val) - allowed)
+            if unknown:
+                raise BridgeError(
+                    f"per_pad['{ref}']: unknown field(s) {unknown}. Allowed: timing_offset_ms.",
+                    400,
+                    "bad_request",
+                )
+            raw = val.get("timing_offset_ms", val.get("timingOffsetMs", 0.0))
+            if raw is None:
+                raw = 0.0
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise BridgeError(
+                    f"per_pad['{ref}'].timing_offset_ms must be a number (ms).",
+                    400,
+                    "bad_request",
+                )
+            ms = float(raw)
+        else:
+            raise BridgeError(
+                f"per_pad['{ref}'] must be a number (ms) or {{'timing_offset_ms': number}}.",
+                400,
+                "bad_request",
+            )
+        if not math.isfinite(ms):
+            raise BridgeError(
+                f"per_pad['{ref}'] timing offset must be a finite number of milliseconds.",
+                400,
+                "bad_request",
+            )
+        if key in offsets and abs(offsets[key] - ms) > 1e-9:
+            raise BridgeError(
+                f"per_pad defines conflicting timing offsets for pad key {key}.",
+                400,
+                "bad_request",
+            )
+        offsets[key] = ms
+    return offsets
+
+
+def compute_hit_start_beats(
+    hit: dict,
+    step_beats: float,
+    swing_config: dict,
+    per_pad_offsets: dict[int, float],
+    tempo: float,
+) -> float:
+    """Compute a hit's absolute start in beats before humanize jitter."""
+    start = float(hit["step"]) * float(step_beats)
+    start = apply_pattern_swing(start, swing_config)
+    ms = float((per_pad_offsets or {}).get(int(hit["key"]), 0.0))
+    if ms:
+        start += ms * float(tempo) / 60000.0
+    return max(0.0, start)
+
+
 def _render_ascii_grid(info: dict, labels: dict[int, str], step_size: float, steps: int) -> str:
     if not info.get("exists"):
         return "(clip is empty)"
@@ -1438,6 +2261,7 @@ def import_notes_clip(
     take_snapshot: bool = True,
     verify: bool = True,
     session: dict | None = None,
+    focus_launcher: bool = True,
 ) -> dict:
     """Write exact notes to a .bwmcp and import into a Clip Launcher slot."""
     spec_notes = _clamp_overlapping_durations(_normalize_bwmcp_notes(notes))
@@ -1496,6 +2320,7 @@ def import_notes_clip(
             "slot": int(slot),
             "path": str(out_path),
             "overwrite": bool(overwrite),
+            "focusLauncher": bool(focus_launcher),
         },
         timeout=35,
     )
@@ -1513,6 +2338,7 @@ def import_notes_clip(
         "file": str(out_path),
         "snapshotId": snapshot["id"] if snapshot else None,
         "bitwigUndo": "The import/replacement is undoable in Bitwig (Ctrl+Z / transport undo).",
+        **_focus_fields(res),
     }
     if verify:
         warnings: list[str] = []
@@ -1927,6 +2753,7 @@ def import_clip(
     track_name: str | None = None,
     track_index: int | None = None,
     overwrite: bool = False,
+    focus_launcher: bool = True,
 ) -> dict:
     track, _ = resolve_track(track_name, track_index)
     probe = _probe_clip(track["index"], slot)
@@ -1948,6 +2775,7 @@ def import_clip(
             "slot": slot,
             "path": abs_path,
             "overwrite": bool(overwrite),
+            "focusLauncher": bool(focus_launcher),
         },
         timeout=35,
     )
@@ -1966,6 +2794,7 @@ def import_clip(
         "playStop": res.get("playStop"),
         "settled": res.get("settled"),
         "snapshotId": snapshot["id"] if snapshot else None,
+        **_focus_fields(res),
     }
 
 
@@ -2251,7 +3080,9 @@ def print_slot_to_arrangement(
         actions.append(f"setPosition({start})")
         transport("arrangerRecord", enabled=True)
         actions.append("arrangerRecord(true)")
-        launch_res = transport("launchClip", track_index=track["index"], slot=int(slot))
+        launch_res = transport(
+            "launchClip", track_index=track["index"], slot=int(slot), focus_launcher=False
+        )
         actions.append(f"launchClip(track {track['index']}, slot {slot})")
         # In Bitwig 5.2 launching a launcher clip from stopped transport starts
         # playback itself; only issue play() if the transport is still stopped.
@@ -2352,12 +3183,46 @@ def write_drum_pattern(
     velocity_jitter: float | None = None,
     seed: int | None = None,
     sync: str = "auto",
+    focus_launcher: bool = True,
+    swing_grid_beats: float | None = None,
+    swing_percent: float | None = None,
+    per_pad: dict | None = None,
 ) -> dict:
+    """Write a drum pattern to a Clip Launcher slot.
+
+    ``grid`` maps pad names to step strings ('.'/' ' rest, 'X' 1.0, 'x' 0.8,
+    'o' 0.6, 'g' 0.3, '1'-'9' = n/9). ``hits`` is a list of dicts with:
+      - ``key`` (int 0..127) or ``pad`` / ``pad_name`` (kit pad name)
+      - ``step`` (float >=0 in step_beats units) or ``startBeats`` /
+        ``start_beats`` / ``beat`` (absolute beats)
+      - ``velocity`` (0..1, or int 1..127, default 0.8)
+      - ``durationBeats`` / ``duration_beats`` / ``duration`` (beats >0,
+        default step_beats), optional ``chance`` (0..1), ``muted`` (bool).
+
+    Swing: ``swing_percent=56`` with ``swing_grid_beats=0.5`` (8th-note pairs)
+    places beats at 0.0, 0.56, 1.0, 1.56 (50 = straight, 66.7 = triplet);
+    ``swing_grid_beats=0.25`` swings 16th pairs. Legacy ``swing`` is a fraction
+    of ``swing_grid_beats`` added to odd subdivisions (kept for compatibility).
+    ``per_pad`` maps pad key/name to milliseconds or ``{'timing_offset_ms': ms}``
+    (e.g. ``{'606 Snare': 14}``). Nonzero swing/per-pad/humanize forces the
+    .bwmcp import path automatically; ``sync='grid'`` rejects micro-timing.
+    """
     if not grid and not hits:
         raise BridgeError("Provide grid (pad name -> step string) or a non-empty hits array.", 400, "bad_request")
     track, session = resolve_track(track_name, track_index, require_drum_pads=True)
+    mode_l = (mode or "replace").lower()
+    if mode_l not in ("replace", "merge"):
+        raise BridgeError('mode must be "replace" or "merge"', 400, "bad_request")
+    if not (step_beats > 0) or not math.isfinite(float(step_beats)):
+        raise BridgeError("step_beats must be > 0", 400, "bad_request")
+    if not isinstance(focus_launcher, bool):
+        raise BridgeError("focus_launcher must be a boolean", 400, "bad_request")
+    swing_cfg = resolve_swing_config(swing, swing_percent, swing_grid_beats, step_beats)
+    tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
     kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
     pads = kit.get("pads", [])
+    per_pad_offsets = resolve_per_pad_timing_offsets(per_pad, pads)
+    per_pad_active = any(abs(ms) > 1e-9 for ms in per_pad_offsets.values())
 
     all_hits: list[dict] = []
     grid_steps = 0
@@ -2373,17 +3238,10 @@ def write_drum_pattern(
             "empty_pattern",
         )
 
-    mode_l = (mode or "replace").lower()
-    if mode_l not in ("replace", "merge"):
-        raise BridgeError('mode must be "replace" or "merge"', 400, "bad_request")
-    if not (step_beats > 0):
-        raise BridgeError("step_beats must be > 0", 400, "bad_request")
-
-    swing_f = float(swing or 0.0)
     human = float(humanize or 0.0)
     timing_ms = timing_jitter_ms if timing_jitter_ms is not None else (human * 10.0 if human > 0 else 0.0)
     vel_jitter = velocity_jitter if velocity_jitter is not None else (human * 0.12 if human > 0 else 0.0)
-    has_micro = swing_f > 0 or timing_ms > 0 or vel_jitter > 0
+    has_micro = bool(swing_cfg["active"]) or per_pad_active or timing_ms > 0 or vel_jitter > 0
 
     sync_m = (sync or "auto").lower()
     if sync_m not in ("auto", "grid", "import"):
@@ -2396,6 +3254,13 @@ def write_drum_pattern(
             "bad_request",
         )
     if not use_import:
+        if has_micro:
+            raise BridgeError(
+                "swing_percent/swing/per_pad timing offsets/humanize require the .bwmcp import path; "
+                "use sync:'auto' or sync:'import'.",
+                400,
+                "bad_request",
+            )
         for h in all_hits:
             if abs(h["step"] - round(h["step"])) > 1e-6:
                 raise BridgeError(
@@ -2410,7 +3275,13 @@ def write_drum_pattern(
     elif grid_steps > 0:
         length = max(step_beats, grid_steps * step_beats)
     else:
-        max_end = max(h["step"] * step_beats + h.get("durationBeats", step_beats) for h in all_hits)
+        extra = max([ms * tempo / 60000.0 for ms in per_pad_offsets.values()] + [0.0])
+        if swing_cfg.get("active"):
+            if swing_cfg.get("mode") == "percent":
+                extra += max(0.0, float(swing_cfg["fraction"]) * float(swing_cfg["pairBeats"]) - float(swing_cfg["gridBeats"]))
+            else:
+                extra += max(0.0, float(swing_cfg.get("legacy", 0.0)) * float(swing_cfg["gridBeats"]))
+        max_end = max(h["step"] * step_beats + h.get("durationBeats", step_beats) for h in all_hits) + max(0.0, extra)
         length = max(4.0, math.ceil(max_end))
     if length <= 0:
         raise BridgeError("length_beats must be > 0", 400, "bad_request")
@@ -2451,6 +3322,7 @@ def write_drum_pattern(
                 "stepSize": step_beats,
                 "lengthBeats": max(1, math.ceil(length)),
                 "notes": notes,
+                "focusLauncher": bool(focus_launcher),
             },
             timeout=25,
         )
@@ -2468,20 +3340,16 @@ def write_drum_pattern(
             "clip": res.get("clip"),
             "snapshotId": snap_id,
             "note": "Grid writes are NOT in Bitwig's Undo stack; use restore_snapshot(snapshot_id) to revert.",
+            **_focus_fields(res),
         }
 
     # Import path: .bwmcp notes preserves micro-timing and is undoable in Bitwig.
-    tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
-    ms_to_beats = lambda ms: (ms * tempo) / 60000.0
     rng = random.Random(seed) if seed is not None else random.Random()
-    jitter_beats = ms_to_beats(timing_ms)
+    jitter_beats = timing_ms * tempo / 60000.0
 
     notes = []
     for h in all_hits:
-        start = h["step"] * step_beats
-        nearest = round(h["step"])
-        if swing_f > 0 and abs(h["step"] - nearest) < 1e-6 and nearest % 2 == 1:
-            start += swing_f * step_beats
+        start = compute_hit_start_beats(h, step_beats, swing_cfg, per_pad_offsets, tempo)
         if jitter_beats > 0:
             start += rng.uniform(-1.0, 1.0) * jitter_beats
         start = max(0.0, start)
@@ -2528,6 +3396,7 @@ def write_drum_pattern(
             "slot": slot,
             "path": str(out_path),
             "overwrite": bool(overwrite),
+            "focusLauncher": bool(focus_launcher),
         },
         timeout=35,
     )
@@ -2545,8 +3414,25 @@ def write_drum_pattern(
     except Exception:
         clear_pattern_store(track["index"], slot)
     timing_bits = []
-    if swing_f > 0:
-        timing_bits.append(f"swing {swing_f * 100:.0f}% of step")
+    if swing_cfg.get("active"):
+        if swing_cfg.get("mode") == "percent":
+            timing_bits.append(
+                f"swing {float(swing_cfg['percent']):.1f}% of {float(swing_cfg['pairBeats']):g}-beat pair "
+                f"(grid {float(swing_cfg['gridBeats']):g} beats)"
+            )
+        else:
+            timing_bits.append(
+                f"swing legacy +{float(swing_cfg.get('legacy', 0.0)):.3f} * "
+                f"{float(swing_cfg['gridBeats']):g}-beat grid on odd subdivisions"
+            )
+    if per_pad_active:
+        labels = {int(p["key"]): str(p.get("name", "")) for p in pads}
+        parts = [
+            f"{labels.get(k, str(k))} {ms:+.1f} ms"
+            for k, ms in sorted(per_pad_offsets.items())
+            if abs(ms) > 1e-9
+        ]
+        timing_bits.append("per-pad timing: " + ", ".join(parts))
     if timing_ms > 0:
         timing_bits.append(f"timing ±{timing_ms:.1f} ms")
     if vel_jitter > 0:
@@ -2564,6 +3450,7 @@ def write_drum_pattern(
         "notesWritten": len(notes),
         "microTiming": timing_bits,
         "file": str(out_path),
+        **_focus_fields(res),
         "snapshotId": snap_id,
         "note": 'Bitwig Undo can revert this insertion (transport action "undo"); restore_snapshot(snapshot_id) also restores the prior clip.',
     }

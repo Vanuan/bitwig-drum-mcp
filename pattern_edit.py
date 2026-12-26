@@ -254,10 +254,23 @@ def adjust_drum_pattern(
     """Apply timing/velocity/duration transforms to a pattern clip.
 
     Order per note: quantize -> timing offset -> swing -> humanize -> velocity ->
-    duration. ``per_pad`` overrides any transform field for the pad key or kit
-    pad name (e.g. ``{"acoustic-snare": {"timing_offset_ms": 6}}``). Setting
-    ``quantize_grid_beats`` to 0 or null in a per-pad override disables global
-    quantization for that pad.
+    duration. ``timing_offset_ms`` / ``timing_offset_beats`` shift notes;
+    ``quantize_grid_beats`` (>0 beats; null/0 disables) with ``quantize_strength``
+    (0..1) snaps; ``velocity_scale``/``velocity_offset``/``velocity_gamma`` and
+    ``duration_scale``/``duration_beats``/``duration_offset_beats`` adjust
+    dynamics and length.
+
+    Swing math: ``swing`` is a fraction of ``swing_grid_beats`` added to notes on
+    odd subdivisions (offset = swing * swing_grid_beats beats; default grid
+    0.25 = 16ths). For musical 56% 8th swing use ``swing=0.12``,
+    ``swing_grid_beats=0.5`` (offbeat 8ths move from 0.5 to 0.56);
+    ``swing=0.2, swing_grid_beats=0.25`` moves odd 16ths +0.05 beats.
+
+    ``per_pad`` maps a pad key or kit pad name to an object of the same
+    transform fields (e.g. ``{"606 Snare": {"timing_offset_ms": 14,
+    "quantize_grid_beats": 0}}``). Setting ``quantize_grid_beats`` to 0/null in a
+    per-pad override disables global quantization for that pad. ``dry_run=true``
+    returns the plan without writing; otherwise writes via .bwmcp import.
     """
     track, session = bitwig.resolve_track(track_name, track_index)
     tempo = float((session or {}).get("transport", {}).get("tempo", 120.0) or 120.0)
