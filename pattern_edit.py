@@ -151,6 +151,7 @@ def _apply_transform(note: dict, tf: dict, tempo: float, rng: random.Random,
     start = float(note.get("startBeats", 0.0) or 0.0)
     vel = float(note.get("velocity", 0.8) or 0.0)
     dur = float(note.get("durationBeats", 0.25) or 0.25)
+    clamped_to_zero = False
 
     grid = tf.get("quantize_grid_beats")
     if grid not in (None, 0, False):
@@ -174,7 +175,9 @@ def _apply_transform(note: dict, tf: dict, tempo: float, rng: random.Random,
 
     if humanize_ms:
         start += rng.uniform(-1.0, 1.0) * humanize_ms * tempo / 60000.0
-    start = max(0.0, start)
+    if start < 0.0:
+        clamped_to_zero = True
+        start = 0.0
 
     vel = vel * float(tf.get("velocity_scale", 1.0) if tf.get("velocity_scale") is not None else 1.0)
     vel += float(tf.get("velocity_offset", 0.0) or 0.0)
@@ -203,6 +206,8 @@ def _apply_transform(note: dict, tf: dict, tempo: float, rng: random.Random,
         "muted": bool(note.get("muted")),
         "channel": int(note.get("channel", 0) or 0),
     }
+    if clamped_to_zero:
+        out["_clampedToZero"] = True
     return out
 
 
@@ -303,6 +308,7 @@ def adjust_drum_pattern(
     rng = random.Random(seed) if seed is not None else random.Random()
     new_notes: list[dict] = []
     dropped_transform = 0
+    clamped_to_zero = 0
     moved = vel_changed = dur_changed = 0
     total_shift = 0.0
     max_shift = 0.0
@@ -322,6 +328,8 @@ def adjust_drum_pattern(
             "durationBeats": float(n["durationBeats"]),
         }
         out = _apply_transform(n, tf, tempo, rng, humanize_ms, humanize_velocity)
+        if out.pop("_clampedToZero", False):
+            clamped_to_zero += 1
         shift = abs(out["startBeats"] - orig["startBeats"])
         if shift > 1e-6:
             moved += 1
@@ -381,6 +389,22 @@ def adjust_drum_pattern(
     for n in new_notes:
         per_key[str(n["key"])] = per_key.get(str(n["key"]), 0) + 1
 
+    boundary_warnings: list[str] = []
+    if clamped_to_zero:
+        boundary_warnings.append(
+            f"{clamped_to_zero} note(s) shifted before beat 0 and were clamped to 0.0 beats."
+        )
+    if dropped_by_length:
+        boundary_warnings.append(
+            f"{dropped_by_length} note(s) were dropped because their shifted startBeats >= "
+            f"loop length {round(length, 6)} beats; increase length_beats to keep them."
+        )
+    if deduped:
+        boundary_warnings.append(
+            f"{deduped} note(s) were collapsed after transform because they landed on the "
+            "same key and startBeats."
+        )
+
     payload_notes = []
     for n in new_notes:
         payload_notes.append(
@@ -412,7 +436,9 @@ def adjust_drum_pattern(
         "dropped": dropped_transform + dropped_by_length,
         "droppedByDropFlag": dropped_transform,
         "droppedByLength": dropped_by_length,
+        "clampedToZero": clamped_to_zero,
         "deduped": deduped,
+        "warnings": list(boundary_warnings),
         "movedNotes": moved,
         "meanAbsShiftBeats": round(total_shift / moved, 6) if moved else 0.0,
         "meanAbsShiftMs": round((total_shift / moved) * 60000.0 / tempo, 3) if moved else 0.0,
@@ -456,7 +482,7 @@ def adjust_drum_pattern(
             "snapshotId": res.get("snapshotId"),
             "settled": res.get("settled"),
             "verified": res.get("verified"),
-            "warnings": res.get("warnings", []),
+            "warnings": [*summary.get("warnings", []), *(res.get("warnings") or [])],
             "readback": res.get("readback"),
             "bitwigUndo": res.get("bitwigUndo"),
         }
@@ -695,6 +721,18 @@ def edit_clip_notes(
     notes = kept
     notes, deduped = _dedupe(notes)
 
+    edit_warnings: list[str] = []
+    if dropped_by_length:
+        edit_warnings.append(
+            f"{dropped_by_length} note(s) were dropped because their startBeats >= "
+            f"loop length {round(length, 6)} beats; increase length_beats or edit the note "
+            "start earlier to keep them."
+        )
+    if deduped:
+        edit_warnings.append(
+            f"{deduped} note(s) were collapsed because they landed on the same key and startBeats."
+        )
+
     per_key: dict[str, int] = {}
     for n in notes:
         per_key[str(n["key"])] = per_key.get(str(n["key"]), 0) + 1
@@ -717,6 +755,7 @@ def edit_clip_notes(
         "added": added,
         "droppedByLength": dropped_by_length,
         "deduped": deduped,
+        "warnings": list(edit_warnings),
         "perKey": per_key,
         "editLog": edit_log,
         "changes": changes[: max(0, int(max_report))],
@@ -747,7 +786,7 @@ def edit_clip_notes(
             "snapshotId": res.get("snapshotId"),
             "settled": res.get("settled"),
             "verified": res.get("verified"),
-            "warnings": res.get("warnings", []),
+            "warnings": [*summary.get("warnings", []), *(res.get("warnings") or [])],
             "readback": res.get("readback"),
             "bitwigUndo": res.get("bitwigUndo"),
         }

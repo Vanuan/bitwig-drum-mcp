@@ -48,6 +48,11 @@ def clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
+def _format_beats(value: float) -> str:
+    text = f"{float(value):.6f}".rstrip("0")
+    return text + "0" if text.endswith(".") else text
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -238,8 +243,139 @@ def format_kit(kit: dict) -> str:
 _canonical_ok = bitwig_core.canonical_ok
 
 
+MCP_SERVER_VERSION = "1.0.0"
+_MCP_SERVER_RUNTIME: dict | None = None
+
+
+def _iso_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _epoch_from_iso_utc(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def mcp_module_hash(module_files: dict[str, str | os.PathLike]) -> str:
+    """Short deterministic hash of the loaded local module sources."""
+    digest = hashlib.sha256()
+    for name in sorted(module_files):
+        digest.update(str(name).encode("utf-8"))
+        digest.update(b"\0")
+        try:
+            digest.update(Path(module_files[name]).read_bytes())
+        except OSError:
+            digest.update(b"<missing>")
+        digest.update(b"\0")
+    return digest.hexdigest()[:12]
+
+
+def register_mcp_server_runtime(
+    *,
+    pid: int,
+    started_at: str,
+    started_at_epoch: float,
+    module_files: dict[str, str | os.PathLike],
+    module_mtimes: dict[str, float] | None = None,
+    server_version: str = MCP_SERVER_VERSION,
+    module_hash: str | None = None,
+) -> dict:
+    """Record this long-lived MCP process identity and loaded module fingerprints."""
+    files = {str(name): str(Path(path).resolve()) for name, path in module_files.items()}
+    if module_mtimes is None:
+        module_mtimes = {}
+        for name, path in files.items():
+            try:
+                module_mtimes[name] = Path(path).stat().st_mtime
+            except OSError:
+                pass
+    runtime = {
+        "pid": int(pid),
+        "startedAt": str(started_at),
+        "startedAtEpoch": float(started_at_epoch),
+        "serverVersion": str(server_version),
+        "moduleHash": module_hash or mcp_module_hash(files),
+        "moduleFiles": files,
+        "moduleMtimes": {str(k): float(v) for k, v in module_mtimes.items()},
+    }
+    global _MCP_SERVER_RUNTIME
+    _MCP_SERVER_RUNTIME = runtime
+    return dict(runtime)
+
+
+def compute_mcp_server_health(runtime: dict | None = None) -> dict:
+    """Report process identity and whether code changed on disk after startup."""
+    rt = _MCP_SERVER_RUNTIME if runtime is None else runtime
+    if not rt:
+        return {
+            "pid": os.getpid(),
+            "startedAt": None,
+            "serverVersion": MCP_SERVER_VERSION,
+            "moduleHash": None,
+            "loadedModules": {},
+            "staleCode": False,
+            "staleFiles": [],
+            "staleFilePaths": [],
+            "warning": "",
+        }
+    started_epoch = rt.get("startedAtEpoch")
+    if started_epoch is None:
+        started_epoch = _epoch_from_iso_utc(rt.get("startedAt"))
+    started_epoch = float(started_epoch or 0.0)
+    files = rt.get("moduleFiles") or {}
+    recorded = rt.get("moduleMtimes") or {}
+    loaded: dict[str, dict] = {}
+    stale_files: list[str] = []
+    stale_paths: list[str] = []
+    for name in sorted(files):
+        path = Path(files[name])
+        rec_mtime = float(recorded.get(name, 0.0) or 0.0)
+        try:
+            cur_mtime = path.stat().st_mtime
+        except OSError:
+            cur_mtime = None
+        loaded[name] = {
+            "path": str(path),
+            "mtimeAtStartup": _iso_utc(rec_mtime) if rec_mtime else None,
+            "mtimeAtStartupEpoch": rec_mtime or None,
+            "mtimeNow": _iso_utc(cur_mtime) if cur_mtime is not None else None,
+            "mtimeNowEpoch": cur_mtime,
+        }
+        if cur_mtime is not None and cur_mtime > started_epoch:
+            stale_files.append(name)
+            stale_paths.append(str(path))
+    stale = bool(stale_files)
+    warning = ""
+    if stale:
+        warning = (
+            f"drum-mcp code changed on disk after this MCP server started at {rt.get('startedAt')}: "
+            f"{', '.join(stale_files)}. Restart the drum-mcp MCP context server in Zed "
+            f"(reload/disable-enable the server or restart Zed) to load the updated tool schema "
+            f"and implementation."
+        )
+    return {
+        "pid": int(rt.get("pid", os.getpid())),
+        "startedAt": rt.get("startedAt"),
+        "serverVersion": rt.get("serverVersion", MCP_SERVER_VERSION),
+        "moduleHash": rt.get("moduleHash"),
+        "loadedModules": loaded,
+        "staleCode": stale,
+        "staleFiles": stale_files,
+        "staleFilePaths": stale_paths,
+        "warning": warning,
+    }
+
+
 def bridge_health() -> dict:
-    return _core_bridge_health()
+    health = _core_bridge_health()
+    if isinstance(health, dict):
+        health = dict(health)
+        health["mcpServer"] = compute_mcp_server_health()
+    return health
 
 
 def server_status() -> dict:
@@ -717,6 +853,7 @@ def load_sample_to_pad(
     pad_name: str | None = None,
     overwrite: bool = False,
     expected_name: str | None = None,
+    pad_label: str | None = None,
 ) -> dict:
     """Load an audio file onto a Drum Machine pad via DrumPad.insertionPoint().insertFile()."""
     if sample_path is None or not str(sample_path).strip():
@@ -735,6 +872,11 @@ def load_sample_to_pad(
         raise BridgeError("overwrite must be a boolean.", 400, "bad_request")
     if expected_name is not None and not isinstance(expected_name, str):
         raise BridgeError("expected_name must be a string.", 400, "bad_request")
+    requested_pad_label: str | None = None
+    if pad_label is not None:
+        if not isinstance(pad_label, str) or not pad_label.strip():
+            raise BridgeError("pad_label must be a non-empty string.", 400, "bad_request")
+        requested_pad_label = pad_label.strip()
 
     resolved_sample = resolve_audio_path(sample_path)
     track, _ = resolve_track(track_name, track_index, require_drum_pads=True)
@@ -774,6 +916,32 @@ def load_sample_to_pad(
     pad_created = res.get("padCreated")
     if pad_created is None:
         pad_created = (not bool(res.get("padExistedBefore"))) and bool(res.get("padExistsAfter"))
+    load_pad_key = int(res.get("padKey", resolved_key))
+    final_pad = res.get("pad") or {}
+    final_pad_name = res.get("nameAfter")
+    pad_label_verified: bool | None = None
+    warnings = list(res.get("warnings") or [])
+    if requested_pad_label is not None:
+        rename_res = bridge_request(
+            "POST",
+            "/v1/params",
+            body={
+                "trackIndex": track["index"],
+                "padKey": load_pad_key,
+                "padLabel": requested_pad_label,
+            },
+            timeout=20,
+        )
+        renamed_pad = rename_res.get("pad") or {}
+        if renamed_pad:
+            final_pad = renamed_pad
+        final_pad_name = renamed_pad.get("name") or final_pad_name
+        pad_label_verified = final_pad_name == requested_pad_label
+        if not pad_label_verified:
+            warnings.append(
+                f"pad_label_not_confirmed: requested '{requested_pad_label}', actual '{final_pad_name}'"
+            )
+            verified = False
     return bitwig_core.canonical_ok(
         {
             "track": {
@@ -781,7 +949,7 @@ def load_sample_to_pad(
                 "name": track["name"],
                 "type": track.get("type", ""),
             },
-            "padKey": res.get("padKey", resolved_key),
+            "padKey": load_pad_key,
             "bankStart": res.get("bankStart"),
             "bankEnd": res.get("bankEnd"),
             "padScrollPosition": res.get("padScrollPosition"),
@@ -794,17 +962,20 @@ def load_sample_to_pad(
             "devicePanelVisible": res.get("devicePanelVisible"),
             "devicePanelKnown": res.get("devicePanelKnown"),
             "panelUiError": res.get("panelUiError"),
-            "pad": res.get("pad"),
+            "pad": final_pad or res.get("pad"),
             "samplePath": res.get("samplePath", str(resolved_sample)),
             "oldPadName": res.get("nameBefore"),
-            "newPadName": res.get("nameAfter"),
+            "newPadName": final_pad_name,
+            "padLabel": final_pad_name if requested_pad_label is not None else None,
+            "padLabelRequested": requested_pad_label,
+            "padLabelVerified": pad_label_verified,
             "sampleNameBefore": res.get("sampleNameBefore"),
             "sampleNameAfter": res.get("sampleNameAfter"),
             "padCreated": bool(pad_created),
             "overwrite": res.get("overwrite", overwrite),
             "devicesBefore": res.get("devicesBefore"),
             "devicesAfter": res.get("devicesAfter"),
-            "warnings": res.get("warnings") or [],
+            "warnings": warnings,
             "undoLabel": res.get("undoLabel"),
         },
         verification="verified" if verified else "acknowledged",
@@ -1541,7 +1712,7 @@ def clip_properties(
     return res
 
 def velocity_from_char(ch: str) -> float | None:
-    if ch in ".-_ ":
+    if ch in ".-_":
         return None
     if ch == "X":
         return 1.0
@@ -1554,9 +1725,10 @@ def velocity_from_char(ch: str) -> float | None:
     if "1" <= ch <= "9":
         return int(ch) / 9.0
     raise BridgeError(
-        f'Unknown grid character "{ch}". Use \'.\' \'-\' rest, \'X\' accent, \'x\' hit, \'o\' medium, \'g\' ghost, or digits 1-9.',
+        f'Unknown grid character "{ch}". Use \'.\'/\'-\'/\'_\' rest, \'X\' accent, \'x\' hit, '
+        f"'o' medium, 'g' ghost, or digits 1-9; '|' and whitespace are ignored separators.",
         400,
-        "bad_grid_char",
+        "bad_grid",
     )
 
 
@@ -1571,27 +1743,34 @@ def char_from_velocity(v: float) -> str:
 
 
 def parse_grid(grid: dict[str, str], pads: list[dict], step_beats: float) -> tuple[list[dict], int]:
+    """Parse pad -> step-string rows into hits plus the step count.
+
+    ``|`` and all whitespace are visual separators: they are ignored before
+    measuring ``grid_steps`` and never advance the step index. Unknown characters
+    raise a ``bad_grid`` error.
+    """
     hits: list[dict] = []
     grid_steps = 0
     for pad_ref, row in grid.items():
         if not isinstance(row, str):
             raise BridgeError(f'grid["{pad_ref}"] must be a string of step characters.', 400, "bad_grid")
         pad = resolve_pad(pads, pad_ref)
-        grid_steps = max(grid_steps, len(row))
-        for i, ch in enumerate(row):
-            if ch in " |":
+        step_idx = 0
+        for ch in row:
+            if ch == "|" or ch.isspace():
                 continue
             vel = velocity_from_char(ch)
-            if vel is None:
-                continue
-            hits.append(
-                {
-                    "key": pad["key"],
-                    "step": float(i),
-                    "velocity": vel,
-                    "durationBeats": step_beats,
-                }
-            )
+            if vel is not None:
+                hits.append(
+                    {
+                        "key": pad["key"],
+                        "step": float(step_idx),
+                        "velocity": vel,
+                        "durationBeats": step_beats,
+                    }
+                )
+            step_idx += 1
+        grid_steps = max(grid_steps, step_idx)
     return hits, grid_steps
 
 
@@ -2262,8 +2441,11 @@ def import_notes_clip(
     verify: bool = True,
     session: dict | None = None,
     focus_launcher: bool = True,
+    shuffle: bool | None = None,
 ) -> dict:
     """Write exact notes to a .bwmcp and import into a Clip Launcher slot."""
+    if shuffle is not None and not isinstance(shuffle, bool):
+        raise BridgeError("shuffle must be a boolean or null.", 400, "bad_request")
     spec_notes = _clamp_overlapping_durations(_normalize_bwmcp_notes(notes))
     if not spec_notes:
         raise BridgeError("notes must not be empty.", 400, "empty_pattern")
@@ -2324,7 +2506,15 @@ def import_notes_clip(
         },
         timeout=35,
     )
-    actual_name = res.get("name", clip_name)
+    imported_name = res.get("name", clip_name)
+    settlement = _apply_import_settlement(
+        track["index"],
+        int(slot),
+        requested_name=base_name,
+        imported_name=imported_name,
+        shuffle=shuffle,
+    )
+    actual_name = settlement["name"] or base_name
     actual_loop = float(res.get("loopLength", length) or length)
     record_clip_source(track["index"], int(slot), str(out_path), actual_name, actual_loop)
     result = {
@@ -2340,8 +2530,12 @@ def import_notes_clip(
         "bitwigUndo": "The import/replacement is undoable in Bitwig (Ctrl+Z / transport undo).",
         **_focus_fields(res),
     }
+    if shuffle is not None:
+        result["shuffle"] = settlement.get("shuffle")
+    if not verify and settlement.get("warnings"):
+        result["warnings"] = settlement["warnings"]
     if verify:
-        warnings: list[str] = []
+        warnings: list[str] = list(settlement.get("warnings") or [])
         max_delta = None
         try:
             grid_notes = _read_settled_grid_notes(track["index"], int(slot), len(spec_notes))
@@ -2738,9 +2932,70 @@ def restore_snapshot(snapshot_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _unique_clip_name(base: str, existing_name: str | None) -> str:
+    """Temporary import name used only so /v1/clip/import can detect replacement.
+
+    The exact requested name is restored by ``_apply_import_settlement`` once the
+    bridge reports the import settled.
+    """
     if not existing_name or base != existing_name:
         return base
     return f"{base} ({datetime.now().strftime('%H:%M:%S')})"
+
+
+def _apply_import_settlement(
+    track_index: int,
+    slot: int,
+    *,
+    requested_name: str | None,
+    imported_name: str | None,
+    shuffle: bool | None = None,
+) -> dict:
+    """Restore the exact requested clip name and optional shuffle after import.
+
+    ``.bwmcp`` imports may initially carry a temporary timestamped name (see
+    ``_unique_clip_name``) and Bitwig can leave clip shuffle enabled. Once the
+    import has settled, apply both through /v1/clip/properties and return its
+    verified read-back.
+    """
+    body: dict = {"trackIndex": int(track_index), "slot": int(slot)}
+    if requested_name is not None and requested_name != (imported_name or ""):
+        body["name"] = requested_name
+    if shuffle is not None:
+        body["shuffle"] = bool(shuffle)
+    if len(body) == 2:
+        return {
+            "name": imported_name if imported_name is not None else (requested_name or ""),
+            "shuffle": None,
+            "verified": True,
+            "warnings": [],
+            "updated": False,
+        }
+    res = bridge_request("POST", "/v1/clip/properties", body=body, timeout=25)
+    out_name = res.get("name")
+    if out_name is None:
+        out_name = requested_name if "name" in body else (imported_name or "")
+    out_shuffle = res.get("shuffle", shuffle)
+    warnings = list(res.get("warnings") or [])
+    verified = res.get("verified")
+    if verified is None:
+        verified = True
+        if "name" in body and out_name != requested_name:
+            verified = False
+            warnings.append(
+                f"name not applied: requested '{requested_name}', actual '{out_name}'"
+            )
+        if "shuffle" in body and bool(out_shuffle) != bool(shuffle):
+            verified = False
+            warnings.append(
+                f"shuffle not applied: requested {bool(shuffle)}, actual {bool(out_shuffle)}"
+            )
+    return {
+        "name": out_name,
+        "shuffle": out_shuffle,
+        "verified": bool(verified),
+        "warnings": warnings,
+        "updated": True,
+    }
 
 
 def _safe_abs_file(path: str) -> str:
@@ -3174,6 +3429,7 @@ def write_drum_pattern(
     mode: str = "replace",
     step_beats: float = 0.25,
     length_beats: float | None = None,
+    repeat_grid: bool = False,
     grid: dict[str, str] | None = None,
     hits: list[dict] | None = None,
     name: str | None = None,
@@ -3187,6 +3443,7 @@ def write_drum_pattern(
     swing_grid_beats: float | None = None,
     swing_percent: float | None = None,
     per_pad: dict | None = None,
+    shuffle: bool | None = None,
 ) -> dict:
     """Write a drum pattern to a Clip Launcher slot.
 
@@ -3199,6 +3456,12 @@ def write_drum_pattern(
       - ``durationBeats`` / ``duration_beats`` / ``duration`` (beats >0,
         default step_beats), optional ``chance`` (0..1), ``muted`` (bool).
 
+    ``repeat_grid=True`` tiles the grid every ``grid_steps * step_beats`` beats
+    across ``length_beats`` before swing, per-pad offsets, and humanize jitter
+    are applied; ``length_beats`` must be an exact multiple of the grid span.
+    Without it, a grid shorter than the loop returns a ``grid_shorter_than_length``
+    warning. Responses include ``perPadCounts`` and ``patternSpanBeats``.
+
     Swing: ``swing_percent=56`` with ``swing_grid_beats=0.5`` (8th-note pairs)
     places beats at 0.0, 0.56, 1.0, 1.56 (50 = straight, 66.7 = triplet);
     ``swing_grid_beats=0.25`` swings 16th pairs. Legacy ``swing`` is a fraction
@@ -3206,9 +3469,15 @@ def write_drum_pattern(
     ``per_pad`` maps pad key/name to milliseconds or ``{'timing_offset_ms': ms}``
     (e.g. ``{'606 Snare': 14}``). Nonzero swing/per-pad/humanize forces the
     .bwmcp import path automatically; ``sync='grid'`` rejects micro-timing.
+    ``shuffle`` explicitly sets clip shuffle; when omitted it defaults to ``False``
+    for .bwmcp imports that carry explicit micro-timing (swing, per-pad offsets,
+    humanize/jitter, or fractional hits) so Global Groove cannot alter the written
+    timing. The exact requested ``name`` is restored once the import settles.
     """
     if not grid and not hits:
         raise BridgeError("Provide grid (pad name -> step string) or a non-empty hits array.", 400, "bad_request")
+    if shuffle is not None and not isinstance(shuffle, bool):
+        raise BridgeError("shuffle must be a boolean or null.", 400, "bad_request")
     track, session = resolve_track(track_name, track_index, require_drum_pads=True)
     mode_l = (mode or "replace").lower()
     if mode_l not in ("replace", "merge"):
@@ -3217,6 +3486,8 @@ def write_drum_pattern(
         raise BridgeError("step_beats must be > 0", 400, "bad_request")
     if not isinstance(focus_launcher, bool):
         raise BridgeError("focus_launcher must be a boolean", 400, "bad_request")
+    if not isinstance(repeat_grid, bool):
+        raise BridgeError("repeat_grid must be a boolean", 400, "bad_request")
     swing_cfg = resolve_swing_config(swing, swing_percent, swing_grid_beats, step_beats)
     tempo = float(session.get("transport", {}).get("tempo", 120.0) or 120.0)
     kit = bridge_request("GET", "/v1/kit", query={"trackIndex": track["index"]}, timeout=20)
@@ -3224,24 +3495,28 @@ def write_drum_pattern(
     per_pad_offsets = resolve_per_pad_timing_offsets(per_pad, pads)
     per_pad_active = any(abs(ms) > 1e-9 for ms in per_pad_offsets.values())
 
-    all_hits: list[dict] = []
+    grid_hits: list[dict] = []
+    hit_hits: list[dict] = []
     grid_steps = 0
     if grid:
         parsed, grid_steps = parse_grid(grid, pads, step_beats)
-        all_hits.extend(parsed)
+        grid_hits.extend(parsed)
     if hits:
-        all_hits.extend(parse_hits(hits, pads, step_beats))
+        hit_hits.extend(parse_hits(hits, pads, step_beats))
+    all_hits = grid_hits + hit_hits
     if not all_hits:
         raise BridgeError(
             "The pattern contains no hits. Use delete_clip to remove a clip or include at least one hit.",
             400,
             "empty_pattern",
         )
+    has_fractional_hits = any(abs(h["step"] - round(h["step"])) > 1e-6 for h in all_hits)
 
     human = float(humanize or 0.0)
     timing_ms = timing_jitter_ms if timing_jitter_ms is not None else (human * 10.0 if human > 0 else 0.0)
     vel_jitter = velocity_jitter if velocity_jitter is not None else (human * 0.12 if human > 0 else 0.0)
     has_micro = bool(swing_cfg["active"]) or per_pad_active or timing_ms > 0 or vel_jitter > 0
+    has_explicit_micro = has_micro or has_fractional_hits
 
     sync_m = (sync or "auto").lower()
     if sync_m not in ("auto", "grid", "import"):
@@ -3261,14 +3536,13 @@ def write_drum_pattern(
                 400,
                 "bad_request",
             )
-        for h in all_hits:
-            if abs(h["step"] - round(h["step"])) > 1e-6:
-                raise BridgeError(
-                    "Hits contain fractional step positions (micro-timing). Use sync:'import' "
-                    "(or add swing/humanize) so the pattern is written via .bwmcp with off-grid timing.",
-                    400,
-                    "fractional_step",
-                )
+        if has_fractional_hits:
+            raise BridgeError(
+                "Hits contain fractional step positions (micro-timing). Use sync:'import' "
+                "(or add swing/humanize) so the pattern is written via .bwmcp with off-grid timing.",
+                400,
+                "fractional_step",
+            )
 
     if length_beats is not None:
         length = float(length_beats)
@@ -3285,6 +3559,78 @@ def write_drum_pattern(
         length = max(4.0, math.ceil(max_end))
     if length <= 0:
         raise BridgeError("length_beats must be > 0", 400, "bad_request")
+
+    grid_span_beats = float(grid_steps) * float(step_beats) if grid_steps > 0 else 0.0
+    repeat_copies = 1
+    if repeat_grid:
+        if not grid or grid_steps <= 0 or grid_span_beats <= 0:
+            raise BridgeError(
+                "repeat_grid=true requires grid with at least one step.",
+                400,
+                "bad_request",
+            )
+        ratio = length / grid_span_beats
+        copies = int(round(ratio))
+        if copies < 1 or abs(ratio - copies) > 1e-6:
+            raise BridgeError(
+                f"repeat_grid=true requires length_beats ({_format_beats(length)}) to be an "
+                f"exact multiple of the grid span ({_format_beats(grid_span_beats)} beats).",
+                400,
+                "bad_request",
+            )
+        repeat_copies = copies
+        if copies > 1:
+            tiled_grid_hits: list[dict] = []
+            for copy_idx in range(copies):
+                step_offset = copy_idx * grid_steps
+                for h in grid_hits:
+                    if copy_idx == 0:
+                        tiled_grid_hits.append(h)
+                    else:
+                        tiled = dict(h)
+                        tiled["step"] = float(h["step"]) + float(step_offset)
+                        tiled_grid_hits.append(tiled)
+            grid_hits = tiled_grid_hits
+            all_hits = grid_hits + hit_hits
+
+    effective_grid_span_beats = grid_span_beats * repeat_copies
+    warnings: list[str] = []
+    if grid and effective_grid_span_beats + 1e-9 < length:
+        warnings.append(
+            f"grid_shorter_than_length: grid covers {_format_beats(effective_grid_span_beats)} beats "
+            f"of the {_format_beats(length)}-beat loop "
+            f"(beats {_format_beats(effective_grid_span_beats)}..{_format_beats(length)} are empty)"
+        )
+
+    hit_span_beats = max(
+        (
+            float(h["step"]) * float(step_beats)
+            + float(h.get("durationBeats") or step_beats)
+            for h in all_hits
+        ),
+        default=0.0,
+    )
+    pattern_span_beats = round(max(effective_grid_span_beats, hit_span_beats), 6)
+
+    counts_by_key: dict[int, int] = {}
+    for h in all_hits:
+        key = int(h["key"])
+        counts_by_key[key] = counts_by_key.get(key, 0) + 1
+    per_pad_counts: dict[str, int] = {}
+    seen_keys: set[int] = set()
+    for p in pads:
+        try:
+            key = int(p.get("key"))
+        except (TypeError, ValueError):
+            continue
+        if key in counts_by_key and key not in seen_keys:
+            label = str(p.get("name") or key)
+            per_pad_counts[label] = per_pad_counts.get(label, 0) + counts_by_key[key]
+            seen_keys.add(key)
+    for key in sorted(counts_by_key):
+        if key not in seen_keys:
+            label = str(key)
+            per_pad_counts[label] = per_pad_counts.get(label, 0) + counts_by_key[key]
 
     probe = _probe_clip(track["index"], slot, step_beats)
     if probe.get("exists") and not overwrite:
@@ -3328,7 +3674,16 @@ def write_drum_pattern(
         )
         clear_clip_source(track["index"], slot)
         clear_pattern_store(track["index"], slot)
-        return {
+        grid_settlement = None
+        if shuffle is not None:
+            grid_settlement = _apply_import_settlement(
+                track["index"],
+                int(slot),
+                requested_name=None,
+                imported_name=None,
+                shuffle=shuffle,
+            )
+        result = {
             "ok": True,
             "sync": "grid",
             "track": {"index": track["index"], "name": track["name"]},
@@ -3336,12 +3691,21 @@ def write_drum_pattern(
             "mode": mode_l,
             "stepBeats": step_beats,
             "notesWritten": len(notes),
+            "perPadCounts": per_pad_counts,
+            "patternSpanBeats": pattern_span_beats,
+            "warnings": list(warnings),
             "writeVerified": res.get("writeVerified"),
             "clip": res.get("clip"),
             "snapshotId": snap_id,
             "note": "Grid writes are NOT in Bitwig's Undo stack; use restore_snapshot(snapshot_id) to revert.",
             **_focus_fields(res),
         }
+        if grid_settlement is not None:
+            result["shuffle"] = grid_settlement.get("shuffle")
+            result["clipPropertiesVerified"] = grid_settlement.get("verified")
+            if grid_settlement.get("warnings"):
+                result["warnings"].extend(grid_settlement["warnings"])
+        return result
 
     # Import path: .bwmcp notes preserves micro-timing and is undoable in Bitwig.
     rng = random.Random(seed) if seed is not None else random.Random()
@@ -3400,14 +3764,27 @@ def write_drum_pattern(
         },
         timeout=35,
     )
-    record_clip_source(track["index"], slot, str(out_path), clip_name, length)
+    imported_name = res.get("name", clip_name)
+    effective_shuffle = shuffle
+    if effective_shuffle is None and has_explicit_micro:
+        effective_shuffle = False
+    settlement = _apply_import_settlement(
+        track["index"],
+        int(slot),
+        requested_name=base_name,
+        imported_name=imported_name,
+        shuffle=effective_shuffle,
+    )
+    actual_name = settlement["name"] or base_name
+    actual_loop = res.get("loopLength", length)
+    record_clip_source(track["index"], slot, str(out_path), actual_name, actual_loop)
     try:
         rb = read_clip_notes(slot, track_index=track["index"], use_canonical=False)
         save_pattern_store(
             track["index"],
             slot,
-            clip_name=res.get("name", clip_name),
-            loop_length=res.get("loopLength", length),
+            clip_name=actual_name,
+            loop_length=actual_loop,
             notes=notes,
             grid_notes=rb["notes"],
         )
@@ -3439,18 +3816,27 @@ def write_drum_pattern(
         timing_bits.append(f"velocity ±{vel_jitter:.2f}")
     if seed is not None:
         timing_bits.append(f"seed {seed}")
-    return {
+    result = {
         "ok": True,
         "sync": "import",
         "track": {"index": track["index"], "name": track["name"]},
         "slot": slot,
-        "clipName": res.get("name", clip_name),
-        "loopBeats": res.get("loopLength", length),
+        "clipName": actual_name,
+        "loopBeats": actual_loop,
         "settled": res.get("settled"),
         "notesWritten": len(notes),
+        "perPadCounts": per_pad_counts,
+        "patternSpanBeats": pattern_span_beats,
         "microTiming": timing_bits,
         "file": str(out_path),
         **_focus_fields(res),
         "snapshotId": snap_id,
         "note": 'Bitwig Undo can revert this insertion (transport action "undo"); restore_snapshot(snapshot_id) also restores the prior clip.',
     }
+    if effective_shuffle is not None:
+        result["shuffle"] = settlement.get("shuffle")
+    result["clipPropertiesVerified"] = settlement.get("verified")
+    result["warnings"] = list(warnings)
+    if settlement.get("warnings"):
+        result["warnings"].extend(settlement["warnings"])
+    return result

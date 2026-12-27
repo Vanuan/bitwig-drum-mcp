@@ -25,6 +25,13 @@
     "mode": "replace",
     "stepBeats": 0.25,
     "notesWritten": 14,
+    "perPadCounts": {
+      "Kick": 4,
+      "Snare 1": 2,
+      "HH Closed": 8
+    },
+    "patternSpanBeats": 4.0,
+    "warnings": [],
     "writeVerified": true,
     "clip": {
       "name": "",

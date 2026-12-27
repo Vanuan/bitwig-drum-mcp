@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -42,6 +43,94 @@ from common import (  # noqa: E402
     resolve_audio_path,
     resolve_output_path,
     samples_dir,
+)
+
+
+STRICT_TOOL_ARGUMENTS_ENABLED = False
+
+
+def _configure_strict_tool_arguments() -> bool:
+    """Force generated FastMCP/Pydantic tool argument models to forbid unknown fields."""
+    global STRICT_TOOL_ARGUMENTS_ENABLED
+    try:
+        from pydantic import ConfigDict, ValidationError
+        from mcp.server.fastmcp.utilities import func_metadata as _fm
+        from mcp.server.fastmcp.exceptions import ToolError as _ToolError
+
+        class _StrictArgModelBase(_fm.ArgModelBase):
+            model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+
+        _fm.ArgModelBase = _StrictArgModelBase
+        original = _fm.FuncMetadata.call_fn_with_arg_validation
+        if not getattr(original, "_drummcp_strict_args", False):
+            async def _strict_call_fn_with_arg_validation(
+                self, fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly=None
+            ):
+                try:
+                    self.arg_model.model_validate(self.pre_parse_json(arguments_to_validate))
+                except ValidationError as e:
+                    details = [
+                        {
+                            "loc": [str(part) for part in err.get("loc", [])],
+                            "msg": str(err.get("msg", "")),
+                            "type": str(err.get("type", "")),
+                        }
+                        for err in e.errors()
+                    ]
+                    message = "; ".join(
+                        f"{'.'.join(d['loc']) or '<arguments>'}: {d['msg']}" for d in details
+                    )
+                    payload = {
+                        "ok": False,
+                        "error": "bad_request",
+                        "message": f"Invalid arguments for tool {getattr(fn, '__name__', 'tool')}: {message}",
+                        "details": details,
+                    }
+                    raise _ToolError(json.dumps(payload, indent=2)) from e
+                return await original(
+                    self,
+                    fn,
+                    fn_is_async,
+                    arguments_to_validate,
+                    arguments_to_pass_directly,
+                )
+
+            _strict_call_fn_with_arg_validation._drummcp_strict_args = True  # type: ignore[attr-defined]
+            _fm.FuncMetadata.call_fn_with_arg_validation = _strict_call_fn_with_arg_validation
+        STRICT_TOOL_ARGUMENTS_ENABLED = True
+        return True
+    except Exception:
+        STRICT_TOOL_ARGUMENTS_ENABLED = False
+        return False
+
+
+_configure_strict_tool_arguments()
+
+MCP_SERVER_VERSION = bitwig.MCP_SERVER_VERSION
+_MCP_STARTED_EPOCH = time.time()
+_MCP_STARTED_AT = (
+    datetime.fromtimestamp(_MCP_STARTED_EPOCH, timezone.utc)
+    .isoformat()
+    .replace("+00:00", "Z")
+)
+_MCP_MODULE_FILES = {
+    "server.py": Path(__file__).resolve(),
+    "bitwig.py": Path(bitwig.__file__).resolve(),
+}
+_MCP_MODULE_MTIMES: dict[str, float] = {}
+for _module_name, _module_path in _MCP_MODULE_FILES.items():
+    try:
+        _MCP_MODULE_MTIMES[_module_name] = _module_path.stat().st_mtime
+    except OSError:
+        pass
+bitwig.register_mcp_server_runtime(
+    pid=os.getpid(),
+    started_at=_MCP_STARTED_AT,
+    started_at_epoch=_MCP_STARTED_EPOCH,
+    module_files=_MCP_MODULE_FILES,
+    module_mtimes=_MCP_MODULE_MTIMES,
+    server_version=MCP_SERVER_VERSION,
+    module_hash=bitwig.mcp_module_hash(_MCP_MODULE_FILES),
 )
 
 mcp = FastMCP(
@@ -138,7 +227,7 @@ def capabilities() -> str:
     return _pretty(
         bitwig_core.capabilities_payload(
             server_name="drumsmcp",
-            server_version="1.0.0",
+            server_version=MCP_SERVER_VERSION,
             profiles=["bitwig-drum-mcp-profile/v0"],
             extensions=[
                 "bitwig-mcp-ext-dsp/v0",
@@ -154,13 +243,29 @@ def capabilities() -> str:
 
 @mcp.tool(
     title="Bitwig bridge health",
-    description="Check the DrumsMCP Bitwig extension at 127.0.0.1:8182: host/app version, API version, importer extension and transport state.",
+    description=(
+        "Check the DrumsMCP Bitwig extension at 127.0.0.1:8182: host/app version, API version, "
+        "importer extension and transport state. Also includes mcpServer with pid, startedAt, "
+        "serverVersion/moduleHash, loaded module mtimes, staleCode/staleFiles, and a warning "
+        "when server.py or bitwig.py changed on disk after this MCP process started (restart "
+        "the drum-mcp MCP context server in Zed to load the update)."
+    ),
 )
 def bridge_health() -> str:
     try:
-        return _pretty(bitwig.bridge_health())
+        health = bitwig.bridge_health()
+        if isinstance(health, dict):
+            health = dict(health)
+            health.setdefault("mcpServer", bitwig.compute_mcp_server_health())
+        return _pretty(health)
     except Exception as e:
-        raise ToolError(f"{type(e).__name__}: {e}")
+        payload = {
+            "ok": False,
+            "error": "bridge_unavailable",
+            "message": f"{type(e).__name__}: {e}",
+            "mcpServer": bitwig.compute_mcp_server_health(),
+        }
+        raise ToolError(json.dumps(payload, indent=2))
 
 
 @mcp.tool(
@@ -210,9 +315,12 @@ def get_project() -> str:
         "across every configured root (including legacy installed-package samples/ layout) and "
         "returns not_found only if it exists in none of them. Duplicate factory samples across "
         "installed-packages versions (e.g. 5.0 and 1.0) are deduplicated by normalized relative "
-        "path, preferring the newest package version. Returns short "
-        "fileId handles (rec:/smp:/proj:/asset:) usable as file_ref/wav_path by DSP tools; "
-        "include_metadata reads headers with soundfile.info only. Read-only."
+        "path, preferring the newest package version. For building a custom Drum Machine kit, use "
+        "scope='assets', one_shots_only=true, and optionally max_duration_sec to exclude /loops/ "
+        "and BPM/loop-named multi-bar loops and filter by duration; one-shots are sorted ahead of "
+        "loops and each entry reports isLoop. Returns short fileId handles "
+        "(rec:/smp:/proj:/asset:) usable as file_ref/wav_path by DSP tools; include_metadata reads "
+        "headers with soundfile.info only. Read-only."
     ),
 )
 def list_audio_files(
@@ -225,6 +333,8 @@ def list_audio_files(
     recursive: bool = True,
     extensions: list[str] | None = None,
     name_contains: str | None = None,
+    one_shots_only: bool = False,
+    max_duration_sec: float | None = None,
 ) -> str:
     try:
         return _pretty(
@@ -238,6 +348,8 @@ def list_audio_files(
                 recursive=recursive,
                 extensions=extensions,
                 name_contains=name_contains,
+                one_shots_only=one_shots_only,
+                max_duration_sec=max_duration_sec,
             )
         )
     except PathResolutionError as e:
@@ -457,10 +569,14 @@ def set_device_param(
         "Insert a Drum Machine device on an Instrument track using the public Extension API. "
         "Resolve the track by track_name or track_index. position is end (default), start, "
         "before, after, or replace; before/after/replace require device_index or device_name "
-        "to identify the existing device. PREFER loading a complete factory kit preset by passing "
-        "preset/kit_name (e.g. 'Legend 808 Normal Kit', 'Legend 606 Multi Kit', 'Legend 909 Normal Kit'); "
-        "call list_drum_kits to discover installed kits. Without a preset this inserts an empty init "
-        "Drum Machine rack. With a preset the bridge loads the .bwpreset directly, waits for pads to "
+        "to identify the existing device. Factory preset loading is supported and returns a "
+        "ready-to-play kit in one call: pass preset/kit_name (e.g. 'Legend 808 Normal Kit', "
+        "'Legend 606 Multi Kit', 'Legend 909 Normal Kit'); call list_drum_kits to discover names. "
+        "Use a preset when the user wants a complete kit. Without a preset this inserts an empty "
+        "init Drum Machine rack; when building a custom kit, search with "
+        "list_audio_files(scope='assets', one_shots_only=true, name_contains='hat') and load each "
+        "hit with load_sample_to_pad(..., pad_label='Kick'/'Snare'/'Closed Hat') instead of loading "
+        "multi-bar loops. With a preset the bridge loads the .bwpreset directly, waits for pads to "
         "populate, scrolls/focuses the Drum Machine pad UI to the populated bank, and returns the "
         "populated pads and padMap directly in the response. Ambiguous names return 409 ambiguous_preset; "
         "unknown names return 404 preset_not_found."
@@ -552,11 +668,14 @@ def load_drum_kit_preset(
         "to the loaded bank. "
         "On an empty pad this creates the pad and a Sampler device and names the pad after the sample; "
         "on an occupied pad it replaces the existing sampler sample only when overwrite=true "
-        "(otherwise 409 pad_occupied). The inserted sample path must be inside the configured "
-        "read roots (project samples/recordings, managed samples, or discovered Bitwig asset roots). "
-        "Polls until the pad + Sampler + sampleName settle, and returns padKey, bankStart/bankEnd, "
-        "padScrollPosition, padFocused, uiPadWidgetFound/uiPadBankFocused/uiPadScrollBefore/uiPadScrollAfter, "
-        "devicePanelVisible, before/after pad and sample names, created/replaced state, and verified readback."
+        "(otherwise 409 pad_occupied). Pass pad_label (e.g. 'Kick', 'Snare', 'Closed Hat') to rename "
+        "the pad after the sample settles in the same call; the response includes padLabel, "
+        "padLabelRequested, padLabelVerified, and the final newPadName. The inserted sample path must "
+        "be inside the configured read roots (project samples/recordings, managed samples, or "
+        "discovered Bitwig asset roots). Polls until the pad + Sampler + sampleName settle, and "
+        "returns padKey, bankStart/bankEnd, padScrollPosition, padFocused, "
+        "uiPadWidgetFound/uiPadBankFocused/uiPadScrollBefore/uiPadScrollAfter, devicePanelVisible, "
+        "before/after pad and sample names, created/replaced state, and verified readback."
     ),
 )
 def load_sample_to_pad(
@@ -567,6 +686,7 @@ def load_sample_to_pad(
     pad_name: str | None = None,
     overwrite: bool = False,
     expected_name: str | None = None,
+    pad_label: str | None = None,
 ) -> str:
     return _canonical_tool(
         bitwig.load_sample_to_pad,
@@ -577,6 +697,7 @@ def load_sample_to_pad(
         pad_name=pad_name,
         overwrite=overwrite,
         expected_name=expected_name,
+        pad_label=pad_label,
     )
 
 
@@ -860,7 +981,15 @@ def read_drum_pattern(
         "Per-pad timing: per_pad={'606 Snare': 14} (or {'606 Snare': {'timing_offset_ms': 14}}) shifts "
         "that pad by milliseconds in the same call. Nonzero swing_percent/swing, per_pad offsets, "
         "humanize, name, or sync='import' writes a .bwmcp import so micro-timing survives and Bitwig "
-        "Undo applies; otherwise uses /v1/clip/grid. overwrite=false default; snapshot saved first.\n"
+        "Undo applies; otherwise uses /v1/clip/grid. overwrite=false default; snapshot saved first. "
+        "The exact requested name is preserved after import settlement. Micro-timed .bwmcp imports "
+        "default to shuffle=false (override with shuffle=true) so Bitwig Global Groove cannot alter "
+        "the explicit timing.\n"
+        "Tiling: write a crisp 1-bar (16 steps at step_beats=0.25 = 4 beats) or 2-bar grid and set "
+        "repeat_grid=True with length_beats=16 to tile it across 4 bars before swing, per_pad, and "
+        "humanize. length_beats must be an exact multiple of the grid span; otherwise omitted "
+        "repeat_grid returns a grid_shorter_than_length warning when the grid stops early. "
+        "Responses include perPadCounts and patternSpanBeats.\n"
         "Hits fields: key int 0..127 OR pad/pad_name str; step float >=0 (in step_beats) OR "
         "startBeats/start_beats float >=0 (absolute beats); velocity float 0..1 (or int 1..127, "
         "default 0.8); durationBeats/duration_beats float >0 beats (default step_beats); optional "
@@ -882,6 +1011,7 @@ def write_drum_pattern(
     mode: Annotated[Literal["replace", "merge"], Field(description="replace clears the slot clip; merge adds notes (grid sync only).")] = "replace",
     step_beats: Annotated[float, Field(description="Grid step duration in quarter-note beats: 0.25=16ths, 0.5=8ths. Default 0.25.", gt=0)] = 0.25,
     length_beats: Annotated[float | None, Field(description="Loop length in beats; derived from grid/hits when omitted.")] = None,
+    repeat_grid: Annotated[bool, Field(description="Tile the grid across length_beats before swing/per_pad/humanize. Requires length_beats to be an exact multiple of grid_steps*step_beats; use for a crisp 1-bar/2-bar grid tiled to 4 bars.")] = False,
     grid: Annotated[dict[str, str] | None, Field(description="Pad name -> step string. Chars: '.'/'-' rest, 'X'=1.0, 'x'=0.8, 'o'=0.6, 'g'=0.3, '1'-'9'=n/9; '|'/' ' ignored. Example: {'606 Kick':'x...x...x...x...','606 Snare':'....x.......x...'}.")] = None,
     hits: Annotated[list[dict] | None, Field(description="List of hit objects. Each: key int 0..127 OR pad/pad_name str (kit pad name); step float >=0 (in step_beats units) OR startBeats/start_beats/beat float >=0 (absolute beats); velocity float 0..1 (or int 1..127, default 0.8); durationBeats/duration_beats/duration float >0 beats (default step_beats); optional chance float 0..1 and muted bool. Example line 1: [{'pad':'606 Kick','step':0,'velocity':0.9,'durationBeats':0.25}]. Example line 2: [{'pad_name':'606 Snare','startBeats':1.0,'velocity':0.8}].")] = None,
     name: Annotated[str | None, Field(description="Clip name; setting a name forces the .bwmcp import path.")] = None,
@@ -895,6 +1025,7 @@ def write_drum_pattern(
     swing_grid_beats: Annotated[float | None, Field(description="Swing subdivision grid in beats: 0.5 = 8th-note pairs (1-beat pair), 0.25 = 16th-note pairs (0.5-beat pair). Default 0.5 for swing_percent, else step_beats.", gt=0)] = None,
     swing_percent: Annotated[float | None, Field(description="Musical swing percent 50..75: 50=straight, 56=offbeat at 0.56 of the pair (8ths with swing_grid_beats=0.5 => 0.0, 0.56, 1.0, 1.56), 66.7=triplet. Do not combine with swing.", ge=50, le=75)] = None,
     per_pad: Annotated[dict | None, Field(description="Per-pad timing offsets in ms keyed by pad key or kit pad name; value is number ms or {'timing_offset_ms': number}. Example: {'606 Snare': 14}. Nonzero offsets force the .bwmcp import path.")] = None,
+    shuffle: Annotated[bool | None, Field(description="Explicit clip shuffle; omit to default shuffle=false for micro-timed .bwmcp imports so Global Groove cannot alter written timing. true/false forces the clip shuffle value.")] = None,
 ) -> str:
     try:
         result = bitwig.write_drum_pattern(
@@ -905,6 +1036,7 @@ def write_drum_pattern(
             mode=mode,
             step_beats=step_beats,
             length_beats=length_beats,
+            repeat_grid=repeat_grid,
             grid=grid,
             hits=hits,
             name=name,
@@ -918,6 +1050,7 @@ def write_drum_pattern(
             swing_grid_beats=swing_grid_beats,
             swing_percent=swing_percent,
             per_pad=per_pad,
+            shuffle=shuffle,
         )
         return _pretty(result)
     except Exception as e:
