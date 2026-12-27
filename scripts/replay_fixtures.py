@@ -214,7 +214,7 @@ async def run(fixtures_dir: Path, result_path: Path | None, include_writes: bool
     }
     record = {
         "suite": {
-            "core": "bitwig-mcp-core/v0",
+            "core": "daw-mcp-core/v0.2",
             "profiles": declared.get("profiles", []),
             "extensions": declared.get("extensions", []),
         },

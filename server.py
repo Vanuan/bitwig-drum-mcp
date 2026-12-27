@@ -217,7 +217,7 @@ def _resolve_input_file(path_or_ref: str) -> Path:
 @mcp.tool(
     title="Spec capabilities",
     description=(
-        "Advertise the implemented bitwig-mcp-core/v0 capabilities, the optional "
+        "Advertise the implemented daw-mcp-core/v0.2 capabilities, the optional "
         "bitwig-drum-mcp-profile/v0 profile, and workflow extensions."
     ),
 )
@@ -271,7 +271,7 @@ def bridge_health() -> str:
 @mcp.tool(
     title="Server status (canonical)",
     description=(
-        "Structured bitwig-mcp-core/v0 server status: host/app version, API version, "
+        "Structured daw-mcp-core/v0.2 server status: host/app version, API version, "
         "importer extension, connection state and transport state."
     ),
 )
@@ -364,7 +364,7 @@ def list_audio_files(
 @mcp.tool(
     title="List tracks (canonical)",
     description=(
-        "Structured bitwig-mcp-core/v0 track list: index, name, type, Drum Machine flag, "
+        "Structured daw-mcp-core/v0.2 track list: index, name, type, Drum Machine flag, "
         "mute, solo and normalized volume."
     ),
 )
@@ -375,7 +375,7 @@ def list_tracks() -> str:
 @mcp.tool(
     title="List scenes (canonical)",
     description=(
-        "Structured bitwig-mcp-core/v0 scene list: index, name, whether the scene has any "
+        "Structured daw-mcp-core/v0.2 scene list: index, name, whether the scene has any "
         "occupied clip slots, and occupied track count."
     ),
 )

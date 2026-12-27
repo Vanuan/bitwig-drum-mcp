@@ -1,6 +1,6 @@
 # Tool conformance fixtures
 
-Place `bitwig-mcp-core/v0` and `bitwig-drum-mcp-profile/v0` per-tool conformance fixtures here as `<tool>.json` or `<tool>.<case>.json`.
+Place `daw-mcp-core/v0.2` and `bitwig-drum-mcp-profile/v0` per-tool conformance fixtures here as `<tool>.json` or `<tool>.<case>.json`.
 
 Format and rules: [`daw-mcp-specification/fixtures/README.md`](https://github.com/Vanuan/daw-mcp-specification/blob/main/fixtures/README.md). Optional fixture fields used by the local runner (`scripts/replay_fixtures.py`): `ignore_paths` (dotted JSON paths ignored during comparison), `ignore_text_patterns` (regexes normalized before comparing formatted text), `write` (skip unless `--include-writes`), `cleanup` (list of `{tool, input}` calls run after replay), `expect_error` / `expected_error_contains` (negative fixtures), and `note` for limitations.
 

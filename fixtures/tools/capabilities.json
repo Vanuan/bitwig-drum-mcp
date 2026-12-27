@@ -1,6 +1,6 @@
 {
   "tool": "capabilities",
-  "profile": "bitwig-mcp-core/v0",
+  "profile": "daw-mcp-core/v0.2",
   "capabilities": [],
   "input": {},
   "expected_output": {
@@ -8,7 +8,7 @@
     "backend": "bitwig",
     "verification": "verified",
     "data": {
-      "spec": "bitwig-mcp-core/v0",
+      "spec": "daw-mcp-core/v0.2",
       "server": {
         "name": "drumsmcp",
         "version": "1.0.0"

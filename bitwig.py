@@ -379,7 +379,7 @@ def bridge_health() -> dict:
 
 
 def server_status() -> dict:
-    """Canonical structured health/status wrapper for bitwig-mcp-core/v0."""
+    """Canonical structured health/status wrapper for daw-mcp-core/v0.2."""
     return bitwig_core.server_status()
 
 
@@ -393,12 +393,12 @@ def get_project() -> dict:
 
 
 def list_tracks() -> dict:
-    """Canonical structured track list for bitwig-mcp-core/v0."""
+    """Canonical structured track list for daw-mcp-core/v0.2."""
     return bitwig_core.list_tracks()
 
 
 def list_scenes() -> dict:
-    """Canonical structured scene list for bitwig-mcp-core/v0."""
+    """Canonical structured scene list for daw-mcp-core/v0.2."""
     return bitwig_core.list_scenes()
 
 
@@ -408,7 +408,7 @@ def launch_clip(
     track_index: int | None = None,
     focus_launcher: bool = True,
 ) -> dict:
-    """Canonical structured clip-launch wrapper for bitwig-mcp-core/v0."""
+    """Canonical structured clip-launch wrapper for daw-mcp-core/v0.2."""
     return bitwig_core.launch_clip(
         slot,
         track_name,

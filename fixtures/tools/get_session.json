@@ -1,6 +1,6 @@
 {
   "tool": "get_session",
-  "profile": "bitwig-mcp-core/v0",
+  "profile": "daw-mcp-core/v0.2",
   "capabilities": [
     "session"
   ],

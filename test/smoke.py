@@ -232,7 +232,7 @@ async def run():
             check(
                 "capabilities",
                 (not res.isError)
-                and cap.get("spec") == "bitwig-mcp-core/v0"
+                and cap.get("spec") == "daw-mcp-core/v0.2"
                 and cap.get("profiles") == ["bitwig-drum-mcp-profile/v0"]
                 and "health" in cap.get("capabilities", [])
                 and "transport" in cap.get("capabilities", [])
